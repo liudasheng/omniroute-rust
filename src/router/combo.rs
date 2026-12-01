@@ -401,7 +401,15 @@ fn candidates_for_combo(
                 let p = spec.split('/').next().unwrap_or(spec);
                 p == "openai" || p.starts_with("openai-compatible-")
             }));
-    let matches_model = combo_can_serve && named_lane;
+    // A combo that *is* the requested name needs no lane evidence: naming it is
+    // the whole grant. Without this, a combo whose members sit on other
+    // providers could not field the request that names it, and the fallback
+    // order would hand the request to whichever combo declares a member with
+    // the same model id. Only the name the caller typed counts — the parsed
+    // model is not evidence, or a `provider/model` request could be hijacked by
+    // an unrelated combo named `model`.
+    let named = requested_name == combo_name;
+    let matches_model = named || (combo_can_serve && named_lane);
     if !matches_model || providers.is_empty() {
         return None;
     }
@@ -832,34 +840,61 @@ pub fn resolve_candidates_with(
         }
     }
 
-    // 1) dashboard-managed combos take precedence over static config combos.
-    for combo in state.combos.list().into_iter().filter(|c| c.enabled) {
-        if let Some(cands) = candidates_for_combo(
-            state,
-            &combo.name,
-            combo.strategy.as_deref(),
-            &combo.providers,
-            &combo.models,
-            model_str,
-            &parsed,
-            fit,
-        ) {
-            return cands;
+    // 1) combos. A combo that *declares* the requested name owns the request:
+    // it is tried before every other combo across both storages, and when none
+    // of its mirrors fields a candidate the request fails rather than being
+    // answered by a combo that merely declares the same model id. Storage order
+    // must not decide which chain serves a request: the per-key allow list is
+    // checked against the requested name, so any substituted chain bypasses
+    // that check.
+    //
+    // A nameless shell (no providers, no models) is an unfinished combo, not a
+    // claim on the name: it must not veto the bare-model resolution below.
+    let requested = model_str.strip_prefix("combo/").unwrap_or(model_str);
+    let is_named = |name: &str| name == requested;
+    let managed: Vec<_> = state.combos.list().into_iter().filter(|c| c.enabled).collect();
+    let ordered = managed
+        .iter()
+        .map(|c| (c.name.as_str(), c.strategy.as_deref(), &c.providers, &c.models))
+        .chain(
+            state
+                .config
+                .combos
+                .iter()
+                .map(|c| (c.name.as_str(), c.strategy.as_deref(), &c.providers, &c.models)),
+        );
+    // Only a combo with at least one provider step can claim the request's
+    // name: `candidates_for_combo` refuses provider-less combos outright, so a
+    // models-only or empty combo can never field it — counting either as a
+    // claim would let an unservable definition veto the bare-model resolution
+    // below, and a models-only combo can never grow into serving one. Shells
+    // stay in `rest`: they can neither veto the request nor outrank a healthy
+    // mirror there.
+    let (named, rest): (Vec<_>, Vec<_>) = ordered.partition(|(name, _, providers, _)| {
+        is_named(name) && !providers.is_empty()
+    });
+    if !named.is_empty() {
+        for (name, strategy, providers, models) in &named {
+            if let Some(cands) = candidates_for_combo(
+                state, name, *strategy, *providers, *models, model_str, &parsed, fit,
+            ) {
+                return cands;
+            }
         }
+        // Every mirror of the named combo is out of service (roster drained or
+        // every member hidden): fail the request instead of letting an
+        // unrelated combo answer under a name the caller — and its allow
+        // list — trust.
+        tracing::warn!(
+            combo = %requested,
+            "named combo is defined but has no available members; failing the request instead of substituting another combo"
+        );
+        return Vec::new();
     }
-
-    // 2) matching config combos
-    for combo in &state.config.combos {
-        if let Some(cands) = candidates_for_combo(
-            state,
-            &combo.name,
-            combo.strategy.as_deref(),
-            &combo.providers,
-            &combo.models,
-            model_str,
-            &parsed,
-            fit,
-        ) {
+    for (name, strategy, providers, models) in rest {
+        if let Some(cands) =
+            candidates_for_combo(state, name, strategy, providers, models, model_str, &parsed, fit)
+        {
             return cands;
         }
     }
@@ -1425,6 +1460,168 @@ mod tests {
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].provider, "groq");
         assert_eq!(cands[0].position, 0);
+    }
+
+    /// A request that *names* a combo must be served by that combo, even when an
+    /// earlier-stored combo could field the same request. The remote gateway
+    /// lost this: a key granted only `deepseek-v4.1-flash` was answered by
+    /// `coding-free` — the fallback order's first combo that both declared the
+    /// model id on a same-lane provider and carried an `openai-compatible-*`
+    /// member — so the request reached a chain its allow list never covered.
+    #[test]
+    fn a_named_combo_outranks_one_that_merely_declares_the_same_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // The live-gateway shape: a same-lane member carries the model id (so
+        // `named_lane` holds) and an `openai-compatible-*` member is present.
+        managed_combo_with_strategy(
+            &state,
+            "coding-free",
+            "round-robin",
+            vec![
+                "opencode-go/deepseek-v4.1-flash".into(),
+                "openai-compatible-omniroute-server/oversea-free".into(),
+            ],
+        );
+        managed_combo_with_strategy(
+            &state,
+            "deepseek-v4.1-flash",
+            "round-robin",
+            vec!["command-code/deepseek/deepseek-v4.1-flash".into()],
+        );
+
+        let cands = resolve_candidates(&state, "deepseek-v4.1-flash");
+        let combos: Vec<_> = cands.iter().filter_map(|c| c.combo.as_deref()).collect();
+        assert_eq!(combos, vec!["deepseek-v4.1-flash"], "{cands:?}");
+        assert!(
+            !cands.iter().any(|c| c.provider.starts_with("openai-compatible-")),
+            "the declaring combo's members must not become reachable: {cands:?}"
+        );
+    }
+
+    /// The named combo owns the request even when it fields nothing: a combo
+    /// whose members are all hidden must fail the request, not hand it to a
+    /// combo that merely declares the model id (that substitute would bypass
+    /// the key's allow list, which was checked against the requested name). A
+    /// nameless shell (no providers at all) is unfinished, not a claim, so it
+    /// must not veto the bare-model resolution either.
+    #[test]
+    fn an_unservable_named_combo_fails_instead_of_falling_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        managed_combo_with_strategy(
+            &state,
+            "glm-5.3-flash",
+            "round-robin",
+            vec!["openai/glm-5.3-flash".into()],
+        );
+        state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
+            id: "hidden-glm".into(),
+            provider: "openai".into(),
+            name: "OpenAI".into(),
+            api_key: Some("k".into()),
+            base_url: None,
+            api_type: None,
+            proxy_url: None,
+            model_list: vec!["glm-5.3-flash".into()],
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: vec!["glm-5.3-flash".into()],
+            enabled: true,
+            created_at_ms: 0,
+        });
+        state.config.credentials.insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+        );
+        managed_combo_with_strategy(
+            &state,
+            "coding-free",
+            "priority",
+            vec![
+                "opencode-go/glm-5.3-flash".into(),
+                "openai-compatible-omniroute-server/oversea-free".into(),
+            ],
+        );
+
+        let cands = resolve_candidates(&state, "glm-5.3-flash");
+        assert!(cands.is_empty(), "expected no candidates, got {cands:?}");
+    }
+
+    /// A nameless shell (no providers, no models) is an unfinished combo: it
+    /// must not swallow the bare-model resolution that a healthy model needs.
+    #[test]
+    fn a_nameless_shell_does_not_veto_the_bare_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let combo = ComboConfig {
+
+            name: "gpt-4o-mini".into(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec![],
+        };
+        let mut state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
+        state
+            .config
+            .credentials
+            .insert("openai".into(), crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                ..Default::default()
+            });
+
+        let cands = resolve_candidates(&state, "gpt-4o-mini");
+        assert!(!cands.is_empty(), "the bare model must still resolve: {cands:?}");
+    }
+
+    /// A models-only combo (providers empty) can never field a request —
+    /// `candidates_for_combo` refuses provider-less combos — so it must not
+    /// count as a claim either: otherwise it would 404 the bare model forever,
+    /// because such a definition cannot grow into serving one.
+    #[test]
+    fn a_models_only_combo_does_not_veto_the_bare_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let combo = ComboConfig {
+            name: "gpt-4o-mini".into(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec!["gpt-4o-mini".into()],
+        };
+        let mut state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
+        state
+            .config
+            .credentials
+            .insert("openai".into(), crate::config::ProviderCredentials {
+                api_key: Some("k".into()),
+                ..Default::default()
+            });
+
+        let cands = resolve_candidates(&state, "gpt-4o-mini");
+        assert!(!cands.is_empty(), "the bare model must still resolve: {cands:?}");
+    }
+
+    /// Naming a combo must outrank a *declaring* combo even across storages:
+    /// config combos are matched after managed ones, but a config combo named by
+    /// the request still wins over a managed combo that merely lists the model.
+    #[test]
+    fn a_named_config_combo_outranks_a_declaring_managed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let combo = ComboConfig {
+            name: "custom-model-x".into(),
+            strategy: Some("priority".into()),
+            providers: vec!["groq/custom-model-x".into()],
+            models: vec![],
+        };
+        let state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
+        managed_combo_with_strategy(&state, "shared", "priority", vec!["openai/custom-model-x".into()]);
+
+        let cands = resolve_candidates(&state, "custom-model-x");
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(cands[0].provider, "groq");
+        assert_eq!(cands[0].combo.as_deref(), Some("custom-model-x"));
     }
 }
 
