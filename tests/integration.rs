@@ -258,6 +258,7 @@ fn mock_router(seen: Seen) -> Router {
         .route("/zen/v1/chat/completions", post(zen_chat))
         .route("/zen-accounts/v1/chat/completions", post(zen_accounts_chat))
         .route("/zen/v1/models", get(zen_models_list))
+        .route("/subquota/v1/chat/completions", post(subquota_chat))
         .route("/beta/v1/images/generations", post(images_generations))
         .route("/beta/v1/audio/transcriptions", post(audio_transcribe))
         .route("/beta/v1/batches", post(batches_create))
@@ -297,6 +298,61 @@ fn reset_free_lane_state() {
 /// the next install, so the keyed-free tests stay independent.
 static FREE_ACCOUNT_PLAN: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> =
     std::sync::Mutex::new(None);
+
+/// Keys whose subscription window the `subquota` mock reports as spent, plus the
+/// keys it saw. A spent key is answered with the tier's own monthly refusal —
+/// per credential, like the real upstream, so a sibling key still serves.
+static SUBQUOTA_SPENT: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+/// Authorization tokens the `subquota` mock saw, in arrival order.
+static SUBQUOTA_CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn install_subquota_plan(spent: &[&str]) {
+    *SUBQUOTA_SPENT.lock().unwrap() =
+        Some(spent.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>());
+    SUBQUOTA_CALLS.lock().unwrap().clear();
+}
+
+/// A subscription-tier chat endpoint that refuses per *credential*: a spent key
+/// gets the monthly `usage limit reached` 429, a healthy one answers normally.
+async fn subquota_chat(
+    axum::extract::State(seen): axum::extract::State<Seen>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim_start_matches("Bearer ")
+        .to_string();
+    SUBQUOTA_CALLS.lock().unwrap().push(token.clone());
+    let spent = SUBQUOTA_SPENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|set| set.contains(&token));
+    if spent {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({"error": {
+                "type": "rate_limit_error",
+                "code": "rate_limit_exceeded",
+                "message": "OpenCode Go usage limit reached (monthly, resets in 7d 5h)."
+            }})),
+        )
+            .into_response();
+    }
+    *seen.lock().unwrap() = Some(body.clone());
+    let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("?").to_string();
+    axum::Json(json!({
+        "id": "chatcmpl-subquota", "object": "chat.completion", "created": 1, "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "SUBQUOTA-HI"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    }))
+    .into_response()
+}
 /// Authorization tokens the keyed free-lane mock saw, in arrival order.
 static FREE_ACCOUNT_CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// `Retry-After` (seconds) the keyed free-lane mock sends with its 429.
@@ -829,6 +885,142 @@ async fn exhausted_subscription_quota_keeps_free_opencode_go_models_dispatchable
         recorded["model"], "beam-free",
         "the paid candidate must be skipped, not dispatched: {recorded}"
     );
+}
+
+/// A subscription refusal answers the *credential*, not the model: each key of
+/// the tier carries its own monthly window, so one spent key must not take an
+/// id offline while its siblings still hold budget. The live symptom was
+/// `All providers failed for model 'coding-flash' ... usage limit reached`
+/// reported by an account set whose other four keys were at ~40% monthly.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
+async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() {
+    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mock_base, _seen) = spawn_mock().await;
+    // No discovered reading: the refusal must be learned from the 429 itself,
+    // which is what the live gateway saw (its usage probe returns no window for
+    // the credential that is actually spent).
+    omniroute_rust::opencode_quota::clear();
+    install_subquota_plan(&["sk-spent"]);
+
+    let combo = ComboConfig {
+        name: "coding-flash".into(),
+        strategy: Some("priority".into()),
+        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.credentials.insert(
+        "opencode-go".into(),
+        ProviderCredentials {
+            api_key: Some("sk-spent".into()),
+            base_url: Some(format!("{mock_base}/subquota/v1")),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(AppState::build(cfg));
+    state.refresh_account_pool(
+        "opencode-go",
+        vec![
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-spent".into(),
+                name: "go-spent".into(),
+                api_key: Some("sk-spent".into()),
+                base_url: None,
+                api_type: None,
+                proxy_url: None,
+            },
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-live".into(),
+                name: "go-live".into(),
+                api_key: Some("sk-live".into()),
+                base_url: None,
+                api_type: None,
+                proxy_url: None,
+            },
+        ],
+    );
+    let gw = spawn_gateway(state).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let calls = SUBQUOTA_CALLS.lock().unwrap().clone();
+    omniroute_rust::opencode_quota::clear();
+    assert_eq!(status, 200, "the sibling account must serve the same candidate: {text}");
+    assert!(text.contains("SUBQUOTA-HI"), "the healthy key must answer: {text}");
+    assert!(
+        calls.contains(&"sk-spent".to_string()) && calls.contains(&"sk-live".to_string()),
+        "both keys of the candidate must be tried: {calls:?}"
+    );
+}
+
+/// The same refusal must not park the model for the *next* request either: the
+/// spent key is cooled on its own, the sibling keeps serving, and no
+/// model-level verdict is recorded from a credential-level 429.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
+async fn a_spent_subscription_account_does_not_cool_the_model() {
+    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mock_base, _seen) = spawn_mock().await;
+    omniroute_rust::opencode_quota::clear();
+    install_subquota_plan(&["sk-spent"]);
+
+    let combo = ComboConfig {
+        name: "coding-flash".into(),
+        strategy: Some("priority".into()),
+        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.credentials.insert(
+        "opencode-go".into(),
+        ProviderCredentials {
+            api_key: Some("sk-spent".into()),
+            base_url: Some(format!("{mock_base}/subquota/v1")),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(AppState::build(cfg));
+    state.refresh_account_pool(
+        "opencode-go",
+        vec![
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-spent".into(),
+                name: "go-spent".into(),
+                api_key: Some("sk-spent".into()),
+                base_url: None,
+                api_type: None,
+                proxy_url: None,
+            },
+            omniroute_rust::state::AccountCredential {
+                connection_id: "conn-live".into(),
+                name: "go-live".into(),
+                api_key: Some("sk-live".into()),
+                base_url: None,
+                api_type: None,
+                proxy_url: None,
+            },
+        ],
+    );
+    let gw = spawn_gateway(state).await;
+    for round in 0..2 {
+        let resp = post_json(
+            &format!("{gw}/v1/chat/completions"),
+            Some("test-key"),
+            json!({"model": "coding-flash", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        assert_eq!(status, 200, "round {round} must still be served: {text}");
+        assert!(text.contains("SUBQUOTA-HI"), "round {round}: {text}");
+    }
+    omniroute_rust::opencode_quota::clear();
 }
 
 /// `auto/free` is a real free strategy: it resolves to the discovered zero-cost

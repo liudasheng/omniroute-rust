@@ -499,6 +499,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let started = Instant::now();
     let deadline = started + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS);
     let mut attempts = 0usize;
+    // Upstream requests issued beyond the candidate count (sibling retries of
+    // one candidate after a credential-scoped quota refusal). Folded into
+    // `attempts` both at the top of each candidate and once more when the pass
+    // loop ends, so the global cap bounds the real number of upstream calls.
+    let mut extra_attempts = 0usize;
     let mut last_err: Option<ApiError> = None;
     // Every upstream failure seen in this loop, used to pick the terminal
     // classification (see `terminal_error`).
@@ -525,6 +530,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // that happens to list that provider.
         let mut probed_providers: Vec<String> = Vec::new();
         for cand in candidates.iter() {
+            // Sibling retries spent on earlier candidates count against the
+            // same cap as the candidates themselves.
+            attempts = attempts.saturating_add(extra_attempts);
+            extra_attempts = 0;
             if attempts >= MAX_GLOBAL_ATTEMPTS || Instant::now() >= deadline {
                 break 'passes;
             }
@@ -669,23 +678,81 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // Draw the account that serves this attempt. The circuit key is
                 // the account's own, so one exhausted key cannot park its
                 // siblings.
-                let account = state.pick_account_for_model(&cand.provider, Some(&cand.model));
-                let circuit_key = match &account {
-                    Some(a) => a.circuit_key(&cand.provider),
-                    None => cand.provider.clone(),
-                };
-                let _in_flight = state.circuits.begin_request_guard(&circuit_key);
-                let result = try_candidate(&state, &req, cand, &entry, &AttemptContext {
-                    started,
-                    tokens_saved,
-                    compressed: compressed_flag,
-                    account: account.clone(),
-                    lane_credential: None,
-                    lane_session: None,
-                    lane_egress: None,
-                })
-                .await;
-                (account, result)
+                let mut account = state.pick_account_for_model(&cand.provider, Some(&cand.model));
+                // Bounded by the account count: the retry exists to reach a
+                // sibling key, not to spin. A counter is used instead of the
+                // circuit keys alone because `circuit_key` collapses to the
+                // provider name for config-level credentials (no connection
+                // id), so two of them would share one key and never look
+                // "already tried".
+                let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
+                let mut tried_keys: Vec<String> = Vec::new();
+                // The candidate itself was already counted by `attempts += 1`
+                // above; only the sibling retries are extra upstream calls.
+                let mut first_try = true;
+                loop {
+                    let circuit_key = match &account {
+                        Some(a) => a.circuit_key(&cand.provider),
+                        None => cand.provider.clone(),
+                    };
+                    if account.is_some() {
+                        tried_keys.push(circuit_key.clone());
+                    }
+                    let result = {
+                        let _in_flight = state.circuits.begin_request_guard(&circuit_key);
+                        let out = try_candidate(&state, &req, cand, &entry, &AttemptContext {
+                            started,
+                            tokens_saved,
+                            compressed: compressed_flag,
+                            account: account.clone(),
+                            lane_credential: None,
+                            lane_session: None,
+                            lane_egress: None,
+                        })
+                        .await;
+                        // Each sibling retry is a real upstream request, so it
+                        // must draw from the same global attempt budget the
+                        // candidate loop is bounded by; otherwise one candidate
+                        // could fan out to every account and overshoot the cap.
+                        if !first_try {
+                            extra_attempts += 1;
+                        }
+                        first_try = false;
+                        out
+                    };
+                    // An upstream quota refusal answers *this credential*, not
+                    // the model: each account carries its own subscription
+                    // budget, so a spent sibling must not park an id the other
+                    // keys can still serve. Cool only the account that said no
+                    // and retry the same candidate on the next one; when every
+                    // account has refused, fall through to the next candidate
+                    // so the chain keeps moving.
+                    let Some(err) = quota_refusal(&result) else {
+                        break (account, result);
+                    };
+                    if !is_account_quota_refusal(cand, err) {
+                        break (account, result);
+                    }
+                    state.circuits.record_account_model_failure(
+                        &cand.provider,
+                        &cand.model,
+                        &circuit_key,
+                        FailureKind::RateLimit,
+                        entry.is_local,
+                    );
+                    tracing::warn!(
+                        provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
+                        status = err.status, "account quota exhausted; retrying this candidate on a sibling account"
+                    );
+                    accounts_left = accounts_left.saturating_sub(1);
+                    if accounts_left == 0 {
+                        break (account, result);
+                    }
+                    match state.pick_account_excluding(&cand.provider, Some(&cand.model), &tried_keys) {
+                        Some(next) => account = Some(next),
+                        None => break (account, result),
+                    }
+                }
             };
             let circuit_key = match &account {
                 Some(a) => a.circuit_key(&cand.provider),
@@ -846,6 +913,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
 
     // all candidates exhausted → combo diagnostics error (parity:
     // errorResponseWithComboDiagnostics)
+    // Sibling retries of the last candidate fold here: the per-candidate fold
+    // only runs when another candidate starts, so the final retries would
+    // otherwise be missing from `attempts`.
+    attempts = attempts.saturating_add(extra_attempts);
     let terminal = terminal_error_for_lanes(&lanes, last_err);
     let dispatched_anything = attempts > 0;
     // Nothing could even be dispatched: the honest upstream status is
@@ -1273,6 +1344,32 @@ fn clamp_output_tokens(body: &mut Value, cap: i64) {
             }
         }
     }
+}
+
+/// The upstream error of a failed attempt, when the failure carries one.
+fn quota_refusal(result: &TryResult) -> Option<&ApiError> {
+    match result {
+        TryResult::Next(err) => Some(err),
+        _ => None,
+    }
+}
+
+/// Is this refusal a *credential*-level quota verdict rather than a verdict
+/// about the model?
+///
+/// A subscription tier bills each API key its own rolling/weekly/monthly
+/// windows, and the upstream answers the key that is spent — not the model.
+/// Treating that as a model verdict takes an id offline while sibling keys of
+/// the same provider still hold dozens of percent of their budget, which is
+/// exactly how a tier with four healthy accounts came to report "usage limit
+/// reached". Payment and auth answers stay candidate-level: those belong to the
+/// account too, but retrying them would only repeat the same refusal.
+fn is_account_quota_refusal(cand: &combo::Candidate, err: &ApiError) -> bool {
+    if err.status != 429 || !subscription_gated(&cand.provider, &cand.model) {
+        return false;
+    }
+    // A free-lane budget refusal is handled by the free lane's own rotation.
+    !crate::opencode_free::is_free_usage_limit(err.status, &err.message)
 }
 
 /// Execute one candidate end-to-end: translate → upstream → translate back.

@@ -716,6 +716,60 @@ impl AppState {
         narrowed.get(offset as usize).cloned()
     }
 
+    /// Draw the next account for `provider`/`model`, skipping the credentials
+    /// whose circuit keys are listed in `exclude` and any credential already
+    /// cooling on this id.
+    ///
+    /// Used to retry one candidate after a credential-scoped quota refusal: the
+    /// refusal belongs to the key that received it, so the same id must be tried
+    /// on a sibling before it is cooled. Returns `None` once every account has
+    /// been tried or is cooling, which is the signal to move on to the next
+    /// candidate.
+    ///
+    /// The per-account model cooldown is honoured here rather than falling back
+    /// to the full pool: a key that just answered 429 is not a retry candidate,
+    /// and handing it back would spend one guaranteed refusal per attempt while
+    /// a possibly-healthy sibling waits.
+    pub fn pick_account_excluding(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        exclude: &[String],
+    ) -> Option<AccountCredential> {
+        let accounts = self.accounts_for(provider);
+        let remaining: Vec<AccountCredential> = accounts
+            .into_iter()
+            .filter(|a| {
+                let key = a.circuit_key(provider);
+                if exclude.iter().any(|excluded| excluded == &key) {
+                    return false;
+                }
+                match model {
+                    Some(m) => {
+                        self.circuits
+                            .account_model_cooldown_remaining_ms(provider, m, &key)
+                            <= 0
+                            // A provider-wide verdict answers every key, so it
+                            // must not hide a sibling that never refused.
+                            && self.circuits.cooldown_remaining_ms(&key) <= 0
+                    }
+                    None => self.circuits.cooldown_remaining_ms(&key) <= 0,
+                }
+            })
+            .collect();
+        if remaining.is_empty() {
+            return None;
+        }
+        // The cursor is shared with the normal rotation so a retry does not
+        // restart from the same end of the list every time.
+        let n = remaining.len() as u64;
+        let offset = self
+            .account_cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % n;
+        remaining.get(offset as usize).cloned()
+    }
+
     /// base url resolution: overlay → config (toml/credentials/registry).
     pub fn base_url_for(&self, registry: &Registry, provider: &str) -> Option<String> {
         if let Some(c) = self
@@ -775,6 +829,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::FailureKind;
 
     /// The request log is a 500-entry ring, so anything counted from a snapshot
     /// stops growing once traffic passes that much. The cumulative counters must
@@ -1064,6 +1119,54 @@ mod tests {
                 "the account being cooled for this model must not be picked"
             );
         }
+    }
+
+    /// A retry after a credential-scoped refusal must reach a *different* key.
+    /// Returning one that is already cooling on this id would spend a
+    /// guaranteed 429 per attempt while a healthy sibling waits, and once every
+    /// key had refused the loop would keep re-picking the same one.
+    #[test]
+    fn pick_account_excluding_skips_accounts_cooling_on_this_model() {
+        let (_dir, state) = two_accounts();
+        let provider = "opencode-go";
+        let model = "some-model";
+        let primary = state
+            .accounts_for(provider)
+            .into_iter()
+            .find(|a| a.label() == "primary")
+            .expect("the primary account");
+
+        state.circuits.record_account_model_failure(
+            provider,
+            model,
+            &primary.circuit_key(provider),
+            FailureKind::RateLimit,
+            false,
+        );
+
+        let picked = state
+            .pick_account_excluding(provider, Some(model), &[])
+            .expect("the sibling is still eligible");
+        assert_eq!(picked.label(), "backup", "the cooling account must be skipped");
+
+        // With every key cooling there is nothing left to retry: the caller
+        // must be told so it can move on to the next candidate.
+        let backup = state
+            .accounts_for(provider)
+            .into_iter()
+            .find(|a| a.label() == "backup")
+            .expect("the backup account");
+        state.circuits.record_account_model_failure(
+            provider,
+            model,
+            &backup.circuit_key(provider),
+            FailureKind::RateLimit,
+            false,
+        );
+        assert!(
+            state.pick_account_excluding(provider, Some(model), &[]).is_none(),
+            "no account is left to retry once every key is cooling"
+        );
     }
 
     /// Without a model-scoped verdict every account stays eligible, so rotation
