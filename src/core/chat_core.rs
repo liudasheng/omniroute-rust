@@ -730,22 +730,30 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     let Some(err) = quota_refusal(&result) else {
                         break (account, result);
                     };
-                    if !is_account_quota_refusal(cand, err) {
+                    let subscription = crate::oauth::is_subscription_provider(&cand.provider);
+                    let quota_retry = is_account_quota_refusal(cand, err)
+                        || (subscription && err.status == 429);
+                    let auth_retry = subscription && matches!(err.status, 401 | 403);
+                    if !quota_retry && !auth_retry {
                         break (account, result);
                     }
-                    state.circuits.record_account_model_failure(
-                        &cand.provider,
-                        &cand.model,
-                        &circuit_key,
-                        FailureKind::RateLimit,
-                        entry.is_local,
-                    );
+                    if quota_retry {
+                        state.circuits.record_account_model_failure(
+                            &cand.provider, &cand.model, &circuit_key,
+                            FailureKind::RateLimit, entry.is_local,
+                        );
+                    } else {
+                        state.circuits.record_failure(&circuit_key,
+                            FailureKind::from_status(err.status), entry.is_local, entry.auth_type);
+                    }
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
-                        status = err.status, "account quota exhausted; retrying this candidate on a sibling account"
+                        status = err.status, "account refused request; considering an eligible sibling account"
                     );
                     accounts_left = accounts_left.saturating_sub(1);
-                    if accounts_left == 0 {
+                    if accounts_left == 0
+                        || attempts.saturating_add(extra_attempts) >= MAX_GLOBAL_ATTEMPTS
+                        || Instant::now() >= deadline {
                         break (account, result);
                     }
                     match state.pick_account_excluding(&cand.provider, Some(&cand.model), &tried_keys) {
@@ -2895,7 +2903,20 @@ async fn try_candidate(
         None
     };
     let body_bytes = Bytes::from(upstream_body.to_string());
-    let dispatched = if let Some(egress) = &free_egress {
+    let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
+        let Some(account) = &account else {
+            return TryResult::Next(ApiError::new(401, "Add an OAuth account for this subscription provider"));
+        };
+        let base = account.base_url.clone()
+            .or_else(|| state.base_url_for(&state.registry, &cand.provider))
+            .unwrap_or_else(|| entry.base_url.clone());
+        match crate::upstream::subscription::execute(
+            state, &cand.provider, &account.connection_id, &cand.model, &base, upstream_body,
+        ).await {
+            Ok(response) => Ok(response),
+            Err(error) => return TryResult::Next(error),
+        }
+    } else if let Some(egress) = &free_egress {
         state
             .upstream
             .execute_free_lane(
@@ -3106,7 +3127,10 @@ async fn try_candidate(
                             "upstream reported no usage on a folded stream; reporting an estimate"
                         );
                     }
-                    TryResult::Responded(json_response(translate_json_response(wire_format, req.inbound_format, &full, &cand.model)), Some(u))
+                    // The accumulator already emits canonical Chat JSON, not
+                    // the provider's native JSON dialect. Translating it as
+                    // Responses/Gemini/Claude again drops content and usage.
+                    TryResult::Responded(json_response(translate_json_response(ProvFormat::OpenAI, req.inbound_format, &full, &cand.model)), Some(u))
                 }
                 Err(e) => TryResult::Next(e),
             }
@@ -3521,7 +3545,9 @@ impl UpstreamSource {
                 let Ok(data) = serde_json::from_str::<Value>(&ev.data) else {
                     return Vec::new();
                 };
-                gemini_stream_to_openai_chunks(&data, model, "chatcmpl-gemini", *created, state)
+                // Cloud Code wraps native Gemini payloads in `response`.
+                let data = data.get("response").unwrap_or(&data);
+                gemini_stream_to_openai_chunks(data, model, "chatcmpl-gemini", *created, state)
             }
             UpstreamSource::Responses(inner) => inner.translate(ev),
         }
@@ -4983,7 +5009,9 @@ mod stream_gap_timer_tests {
             }
         }
         let elapsed = started.elapsed();
-        assert!(ticks >= 4, "the heartbeat should have fired several times, got {ticks}");
+        // Windows timer granularity can coalesce the 20ms sleeps to ~31ms.
+        let minimum_ticks = if cfg!(windows) { 3 } else { 4 };
+        assert!(ticks >= minimum_ticks, "the heartbeat should have fired several times, got {ticks}");
         assert!(
             elapsed.as_millis() >= 120,
             "the gap timer must fire at its own deadline even with keepalives; fired after {elapsed:?}"

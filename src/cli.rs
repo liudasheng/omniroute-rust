@@ -32,6 +32,14 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     if let Some(h) = host {
         config.host = h;
     }
+    // Validate before background tasks or binding a port. API-key-only users
+    // do not need subscription OAuth clients; enabled subscription accounts do.
+    let clients = crate::oauth::OAuthClientConfig::from_env();
+    let connections = crate::server::providers_admin::ProviderConnectionStore::new(&config.data_dir);
+    for connection in connections.all_unmasked().into_iter().filter(|c| c.enabled) {
+        clients.validate_provider(&connection.provider)
+            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    }
     std::fs::create_dir_all(&config.data_dir).ok();
     // Model capabilities: load the on-disk catalog (or the built-in snapshot),
     // then keep it fresh in the background.
@@ -86,7 +94,9 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     }
     crate::opencode_free::spawn_session_saver(config.data_dir.clone(), session_file);
     let addr = format!("{}:{}", config.host, config.port);
-    let state = std::sync::Arc::new(crate::state::AppState::new(config));
+    let mut state = crate::state::AppState::new(config);
+    state.oauth = crate::oauth::OAuthRuntime::with_clients(clients);
+    let state = std::sync::Arc::new(state);
     // OpenCode Go subscription quota: read the provider's own usage endpoint so
     // routing can step over an exhausted window instead of collecting 429s.
     if state.config.opencode_quota_auto_update {

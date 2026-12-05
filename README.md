@@ -24,6 +24,13 @@ Methodology and full data: [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ## Features
 
+> **Subscription adapter warning:** optional Codex/Antigravity adapters impersonate
+> vendor clients and use personal subscriptions as API capacity, which is likely
+> contrary to OpenAI's/Google's terms and may lead to account restrictions.
+> They require operator-owned, authorized OAuth clients configured through the
+> environment; no client credentials are bundled. See
+> [setup, eligibility limits and risks](docs/subscription-providers.md).
+
 - **OpenAI-compatible API**: `/v1/chat/completions`, `/v1/completions` (legacy), `/v1/responses`, `/v1/models`, `/v1/embeddings|rerank|moderations`
 - **Multimodal**: image input in chat across all three upstream formats (`image_url` verbatim for openai-format, claude base64/url blocks, gemini inlineData/fileData); generation surfaces via single-provider passthrough — `/v1/images/{generations,edits,upscale}`, `/v1/audio/{transcriptions,translations,speech}` (multipart raw passthrough), `/v1/videos`, `/v1/ocr`, `/v1/files`, `/v1/batches` (provider via `provider/model` prefix, multipart `model` field, or `x-omniroute-provider` header)
 - **Anthropic-native API**: `/v1/messages`, `/v1/messages/count_tokens` (claude wire format in/out, auto-translated to the target provider)

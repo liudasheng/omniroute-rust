@@ -1440,6 +1440,7 @@ mod tests {
             ..Default::default()
         });
         st.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
+            oauth: Default::default(),
             id: "hidden-openai-model".into(),
             provider: "openai".into(),
             name: "OpenAI".into(),
@@ -1517,6 +1518,7 @@ mod tests {
         );
         state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
             id: "hidden-glm".into(),
+            oauth: Default::default(),
             provider: "openai".into(),
             name: "OpenAI".into(),
             api_key: Some("k".into()),
