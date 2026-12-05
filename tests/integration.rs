@@ -3124,6 +3124,9 @@ async fn models_double_v1_alias_preserves_catalog_and_auth() {
         assert_eq!(catalog["object"], "list");
         let mut ids: Vec<String> = catalog["data"].as_array().unwrap().iter()
             .map(|model| model["id"].as_str().unwrap().to_string()).collect();
+        // Parallel tests can update the process-wide free-lane denial cache.
+        // Compare this test's stable provider rather than that shared roster.
+        ids.retain(|id| id.starts_with("openai-compatible-beta/"));
         ids.sort();
         assert!(!ids.is_empty());
         catalogs.push(ids);
