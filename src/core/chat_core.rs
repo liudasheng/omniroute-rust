@@ -3242,7 +3242,7 @@ fn value_has_output(value: &Value) -> bool {
         for choice in choices {
             for holder in [choice.get("message"), choice.get("delta"), Some(choice)] {
                 let Some(obj) = holder.and_then(|h| h.as_object()) else { continue };
-                for key in ["content", "tool_calls", "text"] {
+                for key in ["content", "reasoning_content", "tool_calls", "text"] {
                     match obj.get(key) {
                         Some(Value::String(v)) if !v.is_empty() => return true,
                         Some(Value::Array(v)) if !v.is_empty() => return true,
@@ -3262,6 +3262,16 @@ fn value_has_output(value: &Value) -> bool {
                     }
                 }
                 Some("tool_use") => return true,
+                // A thinking block is produced reasoning, not silence: a model
+                // that spent its whole budget thinking must not read as empty.
+                // `redacted_thinking` is the safety-rewritten variant; its
+                // payload is opaque, so presence alone counts.
+                Some("thinking") => {
+                    if block.get("thinking").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty()) {
+                        return true;
+                    }
+                }
+                Some("redacted_thinking") => return true,
                 _ => {
                     if block.get("text").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty()) {
                         return true;
@@ -3286,6 +3296,21 @@ fn value_has_output(value: &Value) -> bool {
             }
             if matches!(item.get("type").and_then(|t| t.as_str()), Some("function_call")) {
                 return true;
+            }
+            // A `reasoning` item carries the model's thinking. Empty content
+            // alongside one is a spent reasoning budget, not an empty reply —
+            // but the item itself must carry something: a bare type tag with
+            // no summary, content or encrypted payload is nothing to serve.
+            if matches!(item.get("type").and_then(|t| t.as_str()), Some("reasoning")) {
+                let has_summary = item.get("summary").and_then(|s| s.as_array())
+                    .is_some_and(|items| !items.is_empty());
+                let has_content = item.get("content").and_then(|c| c.as_array())
+                    .is_some_and(|items| !items.is_empty());
+                let has_payload = item.get("encrypted_content")
+                    .and_then(|e| e.as_str()).is_some_and(|e| !e.is_empty());
+                if has_summary || has_content || has_payload {
+                    return true;
+                }
             }
         }
     }
@@ -3401,6 +3426,16 @@ fn upstream_content_is_empty(value: &Value) -> bool {
                 .and_then(|t| t.as_array())
                 .is_some_and(|a| !a.is_empty());
             if has_tools {
+                return false;
+            }
+            // A reasoning model can spend its whole budget thinking and return
+            // only `reasoning_content` (finish_reason `length`): the upstream
+            // answered, so this is not an empty reply.
+            if msg
+                .and_then(|m| m.get("reasoning_content"))
+                .and_then(|r| r.as_str())
+                .is_some_and(|r| !r.is_empty())
+            {
                 return false;
             }
             if let Some(content) = msg.and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
@@ -4571,6 +4606,86 @@ mod tests {
             let usage = synthesized_usage(&json!({"messages": [{"role": "user", "content": "hi"}]}), &reply_text_of(&reply));
             assert!(usage.completion > 0, "zero completion on a non-empty reply");
         }
+    }
+
+    /// A reasoning model can spend its whole output budget thinking and return
+    /// only `reasoning_content` with `finish_reason: length` (measured live:
+    /// `max_tokens=15` → content "", reasoning 63 chars). The upstream
+    /// answered, so folding must not call that reply empty and fall back.
+    #[test]
+    fn reasoning_only_replies_are_not_empty() {
+        let reply = json!({
+            "id": "chatcmpl-r", "object": "chat.completion", "created": 1,
+            "model": "glm-5.3-flash",
+            "choices": [{"index": 0, "message": {
+                "role": "assistant", "content": "",
+                "reasoning_content": "Okay, the user said hi, so I greet back."
+            }, "finish_reason": "length"}]
+        });
+        assert!(value_has_output(&reply), "reasoning is output");
+        assert!(
+            !upstream_content_is_empty(&reply),
+            "a reasoning-only reply must not read as empty"
+        );
+        assert!(!reply_text_of(&reply).is_empty(), "the estimate sees it");
+    }
+
+    /// An actually-empty reply stays empty: no content, no reasoning, no tools.
+    #[test]
+    fn a_reply_with_neither_content_nor_reasoning_is_still_empty() {
+        let reply = json!({
+            "choices": [{"index": 0, "message": {
+                "role": "assistant", "content": ""
+            }, "finish_reason": "stop"}]
+        });
+        assert!(!value_has_output(&reply), "nothing was produced");
+        assert!(upstream_content_is_empty(&reply), "this is the real empty case");
+    }
+
+    /// The same spent-reasoning shape on the Anthropic wire: a `thinking`
+    /// block with no text block. zai/agentrouter and the opencode-go models
+    /// that `format_for_model` maps to Claude serve this shape.
+    #[test]
+    fn an_anthropic_thinking_block_is_output() {
+        let reply = json!({
+            "id": "msg-r", "type": "message", "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "Planning the answer..."}],
+            "stop_reason": "max_tokens"
+        });
+        assert!(value_has_output(&reply), "a thinking block is output");
+        assert!(!upstream_content_is_empty(&reply), "not empty");
+    }
+
+    /// And on the Responses wire: a reasoning item that carries actual
+    /// reasoning (a summary, encrypted payload or content items) counts even
+    /// when no text was produced; a bare type tag does not.
+    #[test]
+    fn a_responses_reasoning_item_is_output() {
+        let with_summary = json!({
+            "id": "resp-r", "object": "response", "status": "incomplete",
+            "output": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought about it"}]}]
+        });
+        assert!(value_has_output(&with_summary), "a summarized reasoning item is output");
+
+        let with_payload = json!({
+            "output": [{"type": "reasoning", "encrypted_content": "opaque"}]
+        });
+        assert!(value_has_output(&with_payload), "an encrypted reasoning item is output");
+
+        let bare = json!({"output": [{"type": "reasoning", "summary": []}]});
+        assert!(!value_has_output(&bare), "a bare type tag is nothing to serve");
+    }
+
+    /// The safety-rewritten thinking block: its payload is opaque, so its
+    /// presence alone counts as produced reasoning.
+    #[test]
+    fn a_redacted_thinking_block_is_output() {
+        let reply = json!({
+            "id": "msg-r", "type": "message", "role": "assistant",
+            "content": [{"type": "redacted_thinking", "data": "opaque"}],
+            "stop_reason": "max_tokens"
+        });
+        assert!(value_has_output(&reply), "redacted thinking is still output");
     }
 
     #[test]
