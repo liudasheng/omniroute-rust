@@ -959,6 +959,90 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
     );
 }
 
+/// The dashboard "Test combo" button must probe a provider's sibling accounts,
+/// not just its first one. One exhausted subscription is not a broken provider:
+/// the Combo page reported the combo as failing while a healthy sibling still
+/// served the same model.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the reading is process-wide; hold it for the whole test
+async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
+    let _quota = QUOTA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mock_base, _seen) = spawn_mock().await;
+    omniroute_rust::opencode_quota::clear();
+    // The first account's window is spent; the second still answers.
+    install_subquota_plan(&["sk-spent"]);
+
+    let combo = ComboConfig {
+        name: "sub-siblings".into(),
+        strategy: Some("priority".into()),
+        providers: vec!["opencode-go/deepseek-v4.1-flash".into()],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    // The connection store persists to `data_dir`, which every test in this
+    // binary shares; a private directory keeps these accounts from leaking into
+    // the suites that run after this one.
+    let data_dir = tempfile::tempdir().unwrap();
+    cfg.data_dir = data_dir.path().to_path_buf();
+    cfg.credentials.insert(
+        "opencode-go".into(),
+        ProviderCredentials {
+            api_key: Some("sk-spent".into()),
+            base_url: Some(format!("{mock_base}/subquota/v1")),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(AppState::build(cfg));
+    // Two accounts of one provider in store order, the spent one first: a probe
+    // that speaks for the provider from its first account alone must report
+    // failure here even though the second one serves.
+    for (id, name, key) in [
+        ("conn-spent", "go-spent", "sk-spent"),
+        ("conn-live", "go-live", "sk-live"),
+    ] {
+        state
+            .provider_connections
+            .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: "opencode-go".into(),
+                name: name.into(),
+                api_key: Some(key.into()),
+                base_url: Some(format!("{mock_base}/subquota/v1")),
+                model_list: vec!["deepseek-v4.1-flash".into()],
+                enabled: true,
+                ..Default::default()
+            });
+    }
+    let gw = spawn_gateway(state).await;
+
+    let resp = post_json(
+        &format!("{gw}/v1/combos/test"),
+        Some("test-key"),
+        json!({"model": "sub-siblings", "execute": true}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "combo test endpoint");
+    let body = resp.json::<Value>().await.unwrap();
+    let first = &body["candidates"][0];
+    assert_eq!(first["tested"], true, "the probe must dispatch: {body}");
+    assert_eq!(
+        first["ok"], true,
+        "an exhausted first account must not fail the provider: {body}"
+    );
+    assert_eq!(
+        first["servedBy"], "go-live",
+        "the healthy sibling is the one that answered: {body}"
+    );
+    assert_eq!(
+        first["accountsAvailable"], 2,
+        "the probe reports how many accounts it could draw on: {body}"
+    );
+    let attempts = first["attempts"].as_array().expect("per-account trail");
+    assert_eq!(attempts.len(), 2, "both accounts must be probed: {body}");
+    assert_eq!(attempts[0]["ok"], false, "the spent account refuses: {body}");
+    assert_eq!(attempts[1]["ok"], true, "the sibling answers: {body}");
+}
+
 /// The same refusal must not park the model for the *next* request either: the
 /// spent key is cooled on its own, the sibling keeps serving, and no
 /// model-level verdict is recorded from a credential-level 429.
