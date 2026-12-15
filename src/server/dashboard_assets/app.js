@@ -2527,7 +2527,7 @@ PAGES.combos = {
             }).join('')}
           </div>
           <div id="cb-stage-body"></div>
-          <div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end">
+          <div id="cb-foot">
             ${idx > 0 ? `<button class="mini" id="cb-back">${esc(T('common.back') || 'Back')}</button>` : ''}
             ${idx < stages().length - 1 ? `<button class="grad-btn" id="cb-next">${esc(cw('next', 'Continue'))} →</button>` : `<button class="grad-btn" id="cb-save">${esc(cw('save', 'Save'))}</button>`}
             <button class="mini" id="cb-cancel">${esc(cw('cancel', 'Cancel'))}</button>

@@ -3532,6 +3532,24 @@ async fn dashboard_shell_served() {
     );
     assert!(card.contains("overflow-y: auto"), "the modal card scrolls when capped: {card}");
 
+    // The builder's action row must stay pinned: Back/Continue/Cancel should not
+    // require scrolling to the end of a long step list.
+    let foot = {
+        let start = css.find("#cb-foot {").expect("builder footer rule");
+        let rest = &css[start..];
+        let end = rest.find('}').expect("builder footer rule ends");
+        &rest[..end]
+    };
+    let foot_lines: Vec<&str> = foot.lines().map(str::trim).collect();
+    assert!(
+        foot_lines.contains(&"position: sticky;"),
+        "the action row sticks: {foot}"
+    );
+    assert!(
+        foot_lines.contains(&"bottom: 0;"),
+        "it pins to the card's bottom edge: {foot}"
+    );
+
     // service actions are management-guarded (parity: sidebar restart/shutdown)
     let r = client
         .post(format!("{gw}/v1/admin/service/restart"))

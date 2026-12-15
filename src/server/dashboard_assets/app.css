@@ -366,6 +366,28 @@ footer { color: var(--color-text-muted); font-size: 12px; padding: 16px 22px 26p
 
 /* ── API key model-access picker (scope modal) ── */
 #modal-card:has(#scope-lists) { width: min(760px, 92vw); }
+
+/* The combo builder's action row stays pinned to the bottom of the scrolling
+   card: with many steps the body scrolls, and a footer that scrolls with it
+   leaves Back/Continue/Cancel out of sight until the operator reaches the end. */
+#cb-foot {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 12px;
+  padding: 10px 0 18px;
+  /* Outrank the card's own background, or the step rows show through. */
+  background: var(--color-card);
+  border-top: 1px solid var(--color-border);
+}
+/* The card's bottom padding would leave a band under the pinned row: the row's
+   box stops above it, so the card's background shows through and scrolling
+   content passes beneath the footer. Drop that padding while the footer is
+   present and let the footer's own padding provide the gap. */
+#modal-card:has(#cb-foot) { padding-bottom: 0; }
 .scope-cols { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; }
 @media (max-width: 700px) { .scope-cols { grid-template-columns: 1fr; } }
 .scope-scroll {
