@@ -3512,6 +3512,25 @@ async fn dashboard_shell_served() {
     assert!(css.contains("[data-theme=\"light\"]"), "light theme block");
     assert!(css.contains(".qs-step"), "quick start card");
     assert!(css.contains(".grp-toggle"), "collapsible sidebar sections");
+    // A modal taller than the viewport (a combo with many steps) must scroll
+    // inside it so its footer buttons stay reachable. Assert on the card's own
+    // block: `overflow-y: auto` appears in other rules too, so a whole-file
+    // search would pass even after this rule lost its scroll.
+    let card = {
+        let start = css.find("#modal-card {").expect("modal card rule");
+        let rest = &css[start..];
+        let end = rest.find('}').expect("modal card rule ends");
+        &rest[..end]
+    };
+    assert!(
+        card.contains("max-height: calc(100vh - 40px)"),
+        "the modal card needs a viewport height cap: {card}"
+    );
+    assert!(
+        card.contains("max-height: calc(100dvh - 40px)"),
+        "the cap must follow the dynamic viewport on mobile: {card}"
+    );
+    assert!(card.contains("overflow-y: auto"), "the modal card scrolls when capped: {card}");
 
     // service actions are management-guarded (parity: sidebar restart/shutdown)
     let r = client

@@ -355,6 +355,13 @@ footer { color: var(--color-text-muted); font-size: 12px; padding: 16px 22px 26p
   border-radius: var(--radius);
   padding: 20px 24px;
   min-width: 320px;
+  /* A tall body (a combo with many steps) must never push the footer buttons
+     off-screen: the card scrolls inside the viewport instead of growing past
+     it, and `align-items: center` on the overlay would otherwise clip both
+     ends with no way to reach them. */
+  max-height: calc(100vh - 40px);
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
 }
 
 /* ── API key model-access picker (scope modal) ── */
