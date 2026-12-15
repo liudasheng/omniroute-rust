@@ -109,6 +109,11 @@ pub const SLOT_POLL_MS: u64 = 20;
 pub const SLOT_WAIT_MS: u64 = 500;
 /// Error code of a budget refusal that never reached the upstream.
 pub const QUOTA_ERROR_CODE: &str = "free_lane_budget";
+/// A saturated pool, not a spent one: every credential is idle but already at
+/// its in-flight cap. It clears in seconds, so it must stay distinguishable
+/// from [`QUOTA_ERROR_CODE`] — callers that treat a spent budget as a reason to
+/// give up for the day would otherwise park a lane that is merely busy.
+pub const SATURATED_ERROR_CODE: &str = "free_lane_saturated";
 /// Separator between a credential bucket and its egress label. `\0` cannot
 /// appear in a connection id or in an egress label, so a bucket key stays
 /// unambiguous.
@@ -1677,7 +1682,7 @@ pub fn concurrency_error() -> ApiError {
             "OpenCode free lane skipped locally: every credential is at its in-flight cap ({SLOT_WAIT_MS} ms wait exceeded). No upstream request was sent; retry shortly."
         ),
     );
-    error.code = QUOTA_ERROR_CODE.to_string();
+    error.code = SATURATED_ERROR_CODE.to_string();
     error
 }
 
@@ -2761,6 +2766,24 @@ mod tests {
             ),
             "conn:conn-1"
         );
+    }
+
+    /// A saturated pool clears in seconds; a spent budget clears at the UTC-day
+    /// rollover. Sharing one code let callers that give up on a spent budget
+    /// also park a lane that is merely busy, so the producer must keep them
+    /// apart.
+    #[test]
+    fn saturation_and_exhaustion_are_distinguishable() {
+        let spent = quota_error(&Exhaustion {
+            reset_at_ms: midday() + 3_600_000,
+            cooldown_until_ms: 0,
+            egress: false,
+        });
+        let busy = concurrency_error();
+        assert_eq!(spent.code, QUOTA_ERROR_CODE);
+        assert_eq!(busy.code, SATURATED_ERROR_CODE);
+        assert_ne!(spent.code, busy.code);
+        assert_eq!(busy.status, 429, "saturation stays retryable");
     }
 
     #[test]

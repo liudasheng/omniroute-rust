@@ -445,6 +445,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let had_viable_candidates = resolved_any;
     let mut smallest_window: Option<i64> = None;
     let mut smallest_required: i64 = 0;
+    // How many candidates this request's own size ruled out. A survivor can
+    // still fail for an unrelated reason (an exhausted free-lane budget), and
+    // the terminal status must then blame the size the client can act on
+    // instead of reporting a rate limit it cannot.
+    let mut window_pruned: usize = 0;
     if prompt_context > 0 || requested_output > 0 {
         candidates.retain(|candidate| {
             let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
@@ -452,6 +457,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             if caps.context_window >= required {
                 true
             } else {
+                window_pruned += 1;
                 smallest_window = Some(smallest_window.map_or(caps.context_window, |w: i64| w.max(caps.context_window)));
                 smallest_required = smallest_required.max(required);
                 false
@@ -823,6 +829,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     if crate::opencode_free::is_free_lane_provider(&cand.provider)
                         && (crate::opencode_free::is_free_usage_limit(err.status, &err.message)
                             || err.code == crate::opencode_free_budget::QUOTA_ERROR_CODE
+                            || err.code == crate::opencode_free_budget::SATURATED_ERROR_CODE
                             || err.code == crate::upstream::bun::EGRESS_ERROR_CODE)
                     {
                         // An egress failure (dead proxy) is likewise not a
@@ -932,6 +939,51 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Retry-After so they can wait for the cooldown instead of giving up.
     let status = terminal.as_ref().map(|e| e.status).unwrap_or(502);
     let status = if dispatched_anything { status } else { 503 };
+    // This request's size already ruled candidates out, and every surviving
+    // failure is the free lane's *own* budget verdict — a wall the client
+    // cannot act on. An exhausted budget answers 429 with a Retry-After up to a
+    // day away, so a client that only sees "rate limited" retries into the same
+    // refusal; the size is the one thing it *can* change. A sibling candidate
+    // that failed for any other reason keeps ownership of the verdict: the
+    // request may well fit, and calling it too large would send the client to
+    // compact a conversation that was never the problem.
+    let size_explains_failure =
+        size_blames_the_request(window_pruned, smallest_window, &lanes, &skipped, terminal.as_ref());
+    if size_explains_failure {
+        let window = smallest_window.unwrap_or(0);
+        let required = smallest_required.max(1);
+        let e = ApiError::context_window_exceeded(required, window, &req.model_str);
+        tracing::warn!(
+            model = %req.model_str,
+            combo = %if combo_name.is_empty() { "-" } else { &combo_name },
+            window_pruned,
+            required,
+            window,
+            attempts,
+            "request failed: the request exceeds every windowed candidate and the surviving lane has no budget"
+        );
+        state.log_request(crate::state::RequestLogEntry {
+            ts_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+            model: req.model_str.clone(),
+            combo: None,
+            combo_known: true,
+            routed_model: None,
+            provider: None,
+            account: None,
+            requester: req.requester.clone(),
+            endpoint: req.endpoint.clone(),
+            reasoning_effort: req.reasoning_effort.clone(),
+            client_ip: req.client_ip.clone(),
+            status: e.status,
+            latency_ms: started.elapsed().as_millis() as u64,
+            tokens_saved,
+            compressed: compressed_flag,
+            prompt_tokens: prompt_context.max(0) as u64,
+            completion_tokens: 0,
+            stream: req.stream,
+        });
+        return e.into();
+    }
     let mut message = format!(
         "All providers failed for model '{}' (combo '{}', attempts: {attempts}).",
         req.model_str,
@@ -1093,6 +1145,43 @@ fn error_meaning(e: &ApiError) -> u8 {
         400 | 404 | 422 => 4,   // request-level
         _ => 5,
     }
+}
+
+/// Should the terminal verdict blame the request's size rather than what the
+/// surviving candidates refused on?
+///
+/// Only when the size has already eliminated candidates *and* every remaining
+/// failure is the free lane's own spent budget. That budget answers 429 with a
+/// Retry-After up to a day away, so a client reading "rate limited" retries into
+/// the same wall forever, while the size is the one thing it can change. Any
+/// other failure — a 5xx, an egress fault, a saturated pool that clears in
+/// seconds — means the request may well fit, and claiming otherwise would send
+/// the client to compact a conversation that was never the problem.
+fn size_blames_the_request(
+    window_pruned: usize,
+    smallest_window: Option<i64>,
+    lanes: &[(String, ApiError)],
+    skipped: &[String],
+    terminal: Option<&ApiError>,
+) -> bool {
+    if window_pruned == 0 || smallest_window.is_none() {
+        return false;
+    }
+    // A candidate that survived the size filter but was never dispatched (a
+    // cooling account, an open circuit, a rate queue) can still hold this
+    // request. The size is therefore not what failed it, and retrying later is
+    // the right advice: leave the verdict alone.
+    if !skipped.is_empty() {
+        return false;
+    }
+    let spent = crate::opencode_free_budget::QUOTA_ERROR_CODE;
+    // The representative verdict must itself be the spent budget, and every
+    // lane must agree. An empty lane list says nothing, so it never qualifies:
+    // an unsupported `all()` over it would otherwise be vacuously true.
+    if !terminal.is_some_and(|e| e.code == spent) {
+        return false;
+    }
+    !lanes.is_empty() && lanes.iter().all(|(_, e)| e.code == spent)
 }
 
 /// Pick the terminal error for a failed combo, knowing **which lane** each
@@ -4727,6 +4816,109 @@ mod tests {
         let mut body = json!({"messages": [{"role": "developer", "content": "rules"}]});
         sanitize_developer_role(&mut body, "qwen-cloud-token-plan", ProvFormat::OpenAIResponses);
         assert_eq!(body["messages"][0]["role"], "developer");
+    }
+
+    fn spent_budget() -> ApiError {
+        let mut e = ApiError::new(429, "every free-lane credential is exhausted or cooling");
+        e.code = crate::opencode_free_budget::QUOTA_ERROR_CODE.to_string();
+        e
+    }
+
+    fn saturated() -> ApiError {
+        let mut e = ApiError::new(429, "every credential is at its in-flight cap");
+        e.code = crate::opencode_free_budget::SATURATED_ERROR_CODE.to_string();
+        e
+    }
+
+    fn lanes_with(errors: Vec<ApiError>) -> Vec<(String, ApiError)> {
+        errors
+            .into_iter()
+            .map(|e| ("opencode".to_string(), e))
+            .collect()
+    }
+
+    /// The size owns the verdict only when it pruned candidates and every
+    /// remaining refusal is the free lane's spent budget. Anything else means
+    /// the request may fit, and calling it too large would send the client to
+    /// compact a conversation that was never the problem.
+    #[test]
+    fn size_blames_the_request_only_for_a_spent_budget_behind_a_pruned_pool() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget()]);
+        assert!(
+            size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&spent)),
+            "spent budget behind pruned candidates is a size refusal"
+        );
+    }
+
+    #[test]
+    fn a_saturated_pool_keeps_its_own_retryable_verdict() {
+        // In-flight saturation clears in seconds; reporting 400 would tell the
+        // client to shrink a request that fits.
+        let sat = saturated();
+        let lanes = lanes_with(vec![saturated()]);
+        assert!(!size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&sat)));
+    }
+
+    #[test]
+    fn a_sibling_failure_of_another_kind_keeps_the_verdict() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget(), ApiError::new(502, "network error")]);
+        assert!(
+            !size_blames_the_request(3, Some(1_048_576), &lanes, &[], Some(&spent)),
+            "a real 5xx owns the verdict even when the size pruned others"
+        );
+    }
+
+    #[test]
+    fn a_skipped_candidate_that_could_hold_the_request_keeps_its_verdict() {
+        // The size filter kept a candidate that is merely cooling; only the
+        // exhausted free lane was actually dispatched. The request still fits,
+        // so the client must retry rather than compact.
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget()]);
+        let skipped = vec!["opencode-go/glm-5.3-flash (unavailable, retry in 5000ms)".to_string()];
+        assert!(!size_blames_the_request(
+            2,
+            Some(1_048_576),
+            &lanes,
+            &skipped,
+            Some(&spent)
+        ));
+    }
+
+    #[test]
+    fn every_lane_spent_still_blames_the_size() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget(), spent_budget()]);
+        assert!(size_blames_the_request(
+            3,
+            Some(1_048_576),
+            &lanes,
+            &[],
+            Some(&spent)
+        ));
+    }
+
+    #[test]
+    fn nothing_was_pruned_keeps_the_upstream_verdict() {
+        let spent = spent_budget();
+        let lanes = lanes_with(vec![spent_budget()]);
+        assert!(!size_blames_the_request(0, Some(1_048_576), &lanes, &[], Some(&spent)));
+        assert!(!size_blames_the_request(3, None, &lanes, &[], Some(&spent)));
+    }
+
+    #[test]
+    fn an_empty_lane_list_never_blames_the_size() {
+        // An unsupported truth over an empty list would otherwise fire here.
+        let spent = spent_budget();
+        assert!(!size_blames_the_request(3, Some(1_048_576), &[], &[], Some(&spent)));
+    }
+
+    #[test]
+    fn a_missing_terminal_error_never_blames_the_size() {
+        let lanes = lanes_with(vec![spent_budget()]);
+        assert!(!size_blames_the_request(3, Some(1_048_576), &lanes, &[], None));
     }
 
     #[test]
