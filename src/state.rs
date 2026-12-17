@@ -346,6 +346,7 @@ impl AppState {
             heartbeat_ms: SSE_HEARTBEAT_INTERVAL_MS,
             readiness_timeout_ms: STREAM_READINESS_TIMEOUT_MS,
             readiness_max_timeout_ms: STREAM_READINESS_MAX_TIMEOUT_MS,
+            preread_timeout_ms: STREAM_PREREAD_TIMEOUT_MS,
             disconnect_grace_ms: DISCONNECT_GRACE_MS,
             rate_rpm: DEFAULT_RATE_RPM,
             rate_min_interval_ms: DEFAULT_RATE_MIN_INTERVAL_MS,

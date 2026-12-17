@@ -283,10 +283,25 @@ async fn cc_record_path(uri: axum::http::Uri, axum::Json(body): axum::Json<Value
     }))
 }
 
+/// An upstream that accepts the request and then says nothing at all.
+async fn empty_stream() -> axum::response::Response {
+    let stream = tokio_stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(
+        "data: [DONE]\n\n",
+    ))]);
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap()
+}
+
 fn mock_router(seen: Seen) -> Router {
     Router::new()
         .route("/alpha/v1/chat/completions", post(alpha_chat))
         .route("/beta/v1/chat/completions", post(openai_chat))
+        // Answers 200 with an SSE stream that ends immediately and carries
+        // nothing: the shape that used to reach the client as an empty turn.
+        .route("/empty/v1/chat/completions", post(empty_stream))
         .route("/sync/v1/models", get(sync_models_list))
         .route("/bgsync/v1/models", get(bg_sync_models_list))
         .route("/authcheck/v1/chat/completions", post(authcheck_chat))
@@ -852,6 +867,55 @@ async fn exhausted_subscription_quota_is_skipped_with_a_diagnostic() {
     assert!(
         text.contains("subscription quota exhausted"),
         "the diagnostic must name the quota gate: {text}"
+    );
+}
+
+/// A stream that answers but produces nothing must be retried on the next
+/// candidate, not handed to the client as a finished empty turn.
+#[tokio::test]
+async fn an_empty_stream_falls_back_instead_of_reaching_the_client() {
+    let (mock_base, _seen) = spawn_mock().await;
+    let combo = ComboConfig {
+        name: "empty-combo".into(),
+        strategy: Some("priority".into()),
+        providers: vec![
+            // Says nothing at all.
+            "openai-compatible-empty/mock-model".into(),
+            // Answers normally: the fallback target.
+            "openai-compatible-beta/mock-model".into(),
+        ],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.credentials.insert(
+        "openai-compatible-empty".into(),
+        ProviderCredentials {
+            api_key: Some("k-empty".into()),
+            base_url: Some(format!("{mock_base}/empty/v1")),
+            ..Default::default()
+        },
+    );
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "empty-combo", "stream": true,
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, 200, "the fallback must answer: {text}");
+    // The second candidate answered: the client sees its stream, not the empty
+    // one. (Only the first frame is asserted: the gateway never promises a
+    // particular frame count to a caller that reads after the fact.)
+    assert!(
+        text.contains("chatcmpl-sse") && text.contains("\"content\":\"ST\""),
+        "the client must receive the second candidate's answer, not an empty turn: {text}"
+    );
+    assert!(
+        !text.contains("empty-combo"),
+        "the empty candidate must not be the one that answered: {text}"
     );
 }
 
@@ -2327,6 +2391,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         heartbeat_ms: 15_000,
         readiness_timeout_ms: 80_000,
         readiness_max_timeout_ms: 180_000,
+        preread_timeout_ms: omniroute_rust::config::STREAM_PREREAD_TIMEOUT_MS,
         disconnect_grace_ms: 10_000,
         rate_rpm: 1_000_000,
         rate_min_interval_ms: 0,
@@ -2406,7 +2471,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
 /// mock records the path it was called on.
 #[tokio::test]
 async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
-    let dir = tempfile::tempdir().unwrap();
+    let _dir = tempfile::tempdir().unwrap();
     let (mock_base, _seen) = spawn_mock().await;
     let mut cfg = test_config(&mock_base, vec![]);
     cfg.credentials.insert(

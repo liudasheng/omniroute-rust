@@ -3258,10 +3258,7 @@ async fn try_candidate(
 
     if is_sse {
         if want_stream {
-            TryResult::Responded(
-                stream_response_pump(state, resp, req.inbound_format, wire_format, cand.model.clone(), cand.provider.clone(), req.model_str.clone(), cand.combo.clone(), account_label.clone(), crate::compression::estimate_body_tokens(&req.body).max(0) as u64, ctx.started, ctx.tokens_saved, ctx.compressed, req.endpoint.clone(), req.reasoning_effort.clone(), req.client_ip.clone(), req.requester.clone()),
-                None,
-            )
+            stream_response_pump(state, resp, req.inbound_format, wire_format, cand.model.clone(), cand.provider.clone(), req.model_str.clone(), cand.combo.clone(), account_label.clone(), crate::compression::estimate_body_tokens(&req.body).max(0) as u64, ctx.started, ctx.tokens_saved, ctx.compressed, req.endpoint.clone(), req.reasoning_effort.clone(), req.client_ip.clone(), req.requester.clone()).await
         } else {
             // forceStream provider (kimi-style): fold upstream SSE into JSON
             match accumulate_stream_json(state, resp, wire_format, cand.model.clone()).await {
@@ -3588,6 +3585,25 @@ fn should_mark_empty_stream_failed(status: u16, reply_text: &str, sent_tool_call
 /// only the OpenAI shape is inspected because the pump sees chunks after
 /// translation, so a provider-native shape (Anthropic `tool_use`, a Responses
 /// `function_call` item) has already been projected.
+/// Has the buffered upstream bytes produced anything a client could use?
+///
+/// Works on the raw stream so it can run before the parser is committed: a
+/// `data:` line that is not the terminal marker is a real payload, while
+/// comments (keepalives) and the marker alone are not.
+fn sse_has_payload(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    // Complete lines only: a `data:` line still being written (`data: [DO`)
+    // would otherwise read as a payload that never arrives.
+    let Some(complete) = text.rfind('\n') else {
+        return false;
+    };
+    text[..complete].lines().any(|line| {
+        line.strip_prefix("data:")
+            .map(str::trim)
+            .is_some_and(|data| !data.is_empty() && data != DONE_MARKER)
+    })
+}
+
 fn chunk_has_tool_call(value: &Value) -> bool {
     let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
         return false;
@@ -3845,7 +3861,7 @@ impl InboundSink {
 
 /// Pump upstream SSE → translated downstream SSE with keepalive heartbeats.
 #[allow(clippy::too_many_arguments)]
-fn stream_response_pump(
+async fn stream_response_pump(
     state: &Arc<AppState>,
     upstream: crate::upstream::executor::UpstreamResponse,
     inbound: Format,
@@ -3867,24 +3883,71 @@ fn stream_response_pump(
     reasoning_effort: Option<String>,
     client_ip: Option<String>,
     requester: Option<String>,
-) -> axum::response::Response {
+) -> TryResult {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
     let idle = Duration::from_millis(state.config.stream_idle_timeout_ms);
     let heartbeat = Duration::from_millis(state.config.heartbeat_ms);
     let readiness = Duration::from_millis(state.config.readiness_timeout_ms);
+    let preread = Duration::from_millis(state.config.preread_timeout_ms);
+
+    let mut byte_stream = upstream.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut up = UpstreamSource::new(upstream_format, model.clone());
+    let mut down = InboundSink::new(inbound, &model);
+    let mut got_first = false;
+    let mut usage = crate::state::TokenUsage::default();
+    let mut reply_text = String::new();
+    let mut sent_tool_call = false;
+    // Bytes the pre-read pulled off the upstream, and any error it hit, both
+    // replayed by the loop below so nothing is decoded twice or lost.
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut pending_error: Option<io::Error> = None;
+    {
+        // Only *decide* here: the frames are produced once, by the loop below,
+        // from the bytes buffered here. Emitting during the pre-read would
+        // advance the sink's state and the replay would start mid-reply.
+        let preread_deadline = tokio::time::sleep(preread);
+        tokio::pin!(preread_deadline);
+        loop {
+            let next = tokio::select! {
+                r = byte_stream.next() => match r {
+                    None => None,
+                    Some(Err(e)) => Some(Err(io::Error::other(e.to_string()))),
+                    Some(Ok(b)) => Some(Ok(b)),
+                },
+                // A slow upstream is not a failure: stop waiting and let the
+                // loop forward it live. Only a stream that *ended* with nothing
+                // is a retryable empty reply.
+                _ = &mut preread_deadline => break,
+            };
+            match next {
+                Some(Ok(buf)) => {
+                    buffered.extend_from_slice(&buf);
+                    if sse_has_payload(&buffered) {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    pending_error = Some(e);
+                    break;
+                }
+                None => {
+                    // The upstream closed. If it never said anything, the
+                    // caller can still be served by another candidate.
+                    if pending_error.is_none() && !sse_has_payload(&buffered) {
+                        return TryResult::Next(ApiError::new(
+                            502,
+                            "upstream returned empty content",
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     let state_for_log = state.clone();
     tokio::spawn(async move {
-        let mut byte_stream = upstream.bytes_stream();
-        let mut parser = SseParser::default();
-        let mut up = UpstreamSource::new(upstream_format, model.clone());
-        let mut down = InboundSink::new(inbound, &model);
-        let mut got_first = false;
-        let mut usage = crate::state::TokenUsage::default();
-        let mut reply_text = String::new();
-        // A reply may carry only a tool call; that is output too, so the
-        // emptiness check below must not call it a failed turn.
-        let mut sent_tool_call = false;
         // 200 until something proves otherwise. A mid-stream transport error
         // used to leave this at 200, so a stream that died halfway was logged
         // as a success and the combo-health page counted it as one.
@@ -3899,15 +3962,45 @@ fn stream_response_pump(
         // loop re-points at a fresh timer whenever progress is made.
         let mut gap_deadline: std::pin::Pin<Box<tokio::time::Sleep>> =
             Box::pin(tokio::time::sleep(readiness));
+        // Hold the stream back until it proves it can produce something.
+        //
+        // Once the response is handed to the client the attempt is committed:
+        // the status is already 200 and no fallback can run. A stream that ends
+        // with nothing at all would reach the caller as a finished empty turn,
+        // so the first real payload (text, reasoning or a tool call) is awaited
+        // here, where returning early is still possible. Frames read during the
+        // wait are queued and replayed below, so nothing is lost.
+        //
+        // Bounded by `preread`: an upstream that thinks for a long time is not
+        // a failure, and holding its bytes past the budget would only delay an
+        // answer that is coming anyway. On expiry the stream is committed and
+        // forwarded live.
         // Labeled: a client disconnect is discovered deep inside nested
         // loops (parser → chunk → frame) and a bare `break` there would only
         // leave the innermost one, letting the pump keep hammering a dead
         // channel. `break 'pump` reaches the log at the tail either way.
+        // The pre-read pulled these bytes off the upstream already; the loop
+        // must decode them before asking for more, or the head of the reply is
+        // lost.
+        let mut queued: Vec<Result<Bytes, io::Error>> = Vec::new();
+        if !buffered.is_empty() {
+            queued.push(Ok(Bytes::from(std::mem::take(&mut buffered))));
+        }
+        if let Some(e) = pending_error.take() {
+            // After the bytes: an upstream that sent something and then died
+            // must not look like a clean finish.
+            queued.push(Err(e));
+        }
+        let mut queued = queued.into_iter();
+
         'pump: loop {
+
             // Wait for upstream bytes. First byte honors the readiness
             // timeout; afterwards each gap honors the stream-idle timeout;
             // the heartbeat fires a keepalive comment when no bytes arrive.
-            let next: Option<Result<Bytes, io::Error>> = tokio::select! {
+            let next: Option<Result<Bytes, io::Error>> = match queued.next() {
+                Some(item) => Some(item),
+                None => tokio::select! {
                 r = byte_stream.next() => match r {
                     None => None,
                     Some(Err(e)) => Some(Err(io::Error::other(e.to_string()))),
@@ -3926,6 +4019,7 @@ fn stream_response_pump(
                     continue;
                 }
                 _ = &mut gap_deadline => None,
+                },
             };
             match next {
                 None => break,
@@ -3967,14 +4061,10 @@ fn stream_response_pump(
             }
         }
 
-        // A stream that carried no output at all is not a success, even though
-        // the upstream answered 200 and closed cleanly: the client would get a
-        // finished turn with nothing in it, and the log would show a healthy
-        // `0|0` row that hides the failure. The non-streaming path already
-        // fails such a reply; the pump must record the same verdict. It cannot
-        // fall back any more (the response body is already committed to the
-        // client), so the status is what carries the truth to the log and the
-        // combo-health view.
+        // A stream that ends with nothing usable is not a success, even when the
+        // upstream answered 200: the client would get a finished turn with
+        // nothing in it. A status set earlier still wins (499 client gone, 502
+        // transport error), so this never re-labels a caller-caused end.
         if should_mark_empty_stream_failed(upstream_status, &reply_text, sent_tool_call) {
             upstream_status = 502;
             tracing::warn!(
@@ -4044,14 +4134,17 @@ fn stream_response_pump(
         });
     });
 
-    axum::http::Response::builder()
-        .status(200)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("connection", "keep-alive")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
-        .unwrap()
+    TryResult::Responded(
+        axum::http::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .header("connection", "keep-alive")
+            .header("x-accel-buffering", "no")
+            .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+            .unwrap(),
+        None,
+    )
 }
 
 /// Accumulate a forced upstream SSE stream into one chat.completion JSON

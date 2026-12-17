@@ -53,6 +53,10 @@ pub const STREAM_IDLE_TIMEOUT_MS: u64 = 600_000;
 pub const STREAM_READINESS_TIMEOUT_MS: u64 = 80_000;
 pub const STREAM_READINESS_MAX_TIMEOUT_MS: u64 = 180_000;
 pub const SSE_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+/// How long the gateway holds a stream back waiting for its first real payload
+/// before it commits the response and forwards live. Bounded so a caller never
+/// waits on a stream that will never say anything.
+pub const STREAM_PREREAD_TIMEOUT_MS: u64 = 10_000;
 pub const DISCONNECT_GRACE_MS: u64 = 10_000;
 
 /// Provider `/models` background refresh cadence. Four hours keeps
@@ -376,6 +380,7 @@ pub struct Config {
     pub heartbeat_ms: u64,
     pub readiness_timeout_ms: u64,
     pub readiness_max_timeout_ms: u64,
+    pub preread_timeout_ms: u64,
     pub disconnect_grace_ms: u64,
     /// provider id → credentials
     /// rate limit knobs (env-overridable, parity with the original's request queue)
@@ -707,6 +712,7 @@ impl Config {
             heartbeat_ms: env_get("SSE_HEARTBEAT_INTERVAL_MS").and_then(|v| v.parse().ok()).unwrap_or(SSE_HEARTBEAT_INTERVAL_MS),
             readiness_timeout_ms: env_get("STREAM_READINESS_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(STREAM_READINESS_TIMEOUT_MS),
             readiness_max_timeout_ms: env_get("STREAM_READINESS_MAX_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(STREAM_READINESS_MAX_TIMEOUT_MS),
+            preread_timeout_ms: env_get("STREAM_PREREAD_TIMEOUT_MS").and_then(|v| v.parse().ok()).unwrap_or(STREAM_PREREAD_TIMEOUT_MS),
             disconnect_grace_ms: env_get("STREAM_DISCONNECT_GRACE_PERIOD_MS").and_then(|v| v.parse().ok()).unwrap_or(DISCONNECT_GRACE_MS),
             rate_rpm: env_get("OMNIROUTE_REQUESTS_PER_MINUTE").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RATE_RPM),
             rate_min_interval_ms: env_get("OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RATE_MIN_INTERVAL_MS),
