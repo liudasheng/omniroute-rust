@@ -93,6 +93,16 @@ enum TryResult {
 
 /// Translate a request body between wire formats and aim it at `model`.
 fn translate_request_body(from: Format, to: ProvFormat, body: &Value, model: String, stream: bool) -> Value {
+    // Same dialect on both ends: the chat projection in the middle is lossy
+    // (it carries only the fields chat understands), so going through it would
+    // drop Responses-only fields such as `store`, `include`, `text.format` or
+    // `previous_response_id` even though the upstream speaks Responses.
+    if from == Format::OpenAIResponses && to == ProvFormat::OpenAIResponses {
+        let mut passthrough = body.clone();
+        passthrough["model"] = json!(model);
+        passthrough["stream"] = json!(stream);
+        return passthrough;
+    }
     let mut openai_shape: Value = match from {
         Format::OpenAI => body.clone(),
         Format::Claude => claude_request_to_openai(body),
@@ -2855,6 +2865,42 @@ fn sanitize_developer_role(body: &mut Value, provider: &str, wire_format: ProvFo
     }
 }
 
+/// Pick the wire format to speak to the upstream.
+///
+/// Command Code honours `reasoning.effort` only on `/provider/v1/responses` —
+/// the chat endpoint drops it silently, so a caller that asked for less
+/// thinking still pays for it out of the output budget. When the caller itself
+/// spoke the Responses shape we keep that shape upstream instead of projecting
+/// it down to chat. The body's own shape decides, not the model name: a chat
+/// request keeps the chat endpoint, so nothing changes for callers that never
+/// used Responses.
+fn upstream_wire_format(
+    state: &Arc<AppState>,
+    req: &ChatRequest,
+    cand: &combo::Candidate,
+) -> ProvFormat {
+    keep_responses_shape_for_command_code(
+        &cand.provider,
+        req.inbound_format,
+        state.format_for_model(&cand.provider, &cand.model),
+    )
+}
+
+/// The decision itself, split out so it can be pinned without an `AppState`.
+fn keep_responses_shape_for_command_code(
+    provider: &str,
+    inbound: Format,
+    configured: ProvFormat,
+) -> ProvFormat {
+    if provider == "command-code"
+        && inbound == Format::OpenAIResponses
+        && configured == ProvFormat::OpenAI
+    {
+        return ProvFormat::OpenAIResponses;
+    }
+    configured
+}
+
 async fn try_candidate(
     state: &Arc<AppState>,
     req: &ChatRequest,
@@ -2862,7 +2908,7 @@ async fn try_candidate(
     entry: &RegistryEntry,
     ctx: &AttemptContext,
 ) -> TryResult {
-    let wire_format = state.format_for_model(&cand.provider, &cand.model);
+    let wire_format = upstream_wire_format(state, req, cand);
     let mut wire_entry = entry.clone();
     wire_entry.format = wire_format;
     let want_stream = req.stream;
@@ -4378,6 +4424,37 @@ mod tests {
         assert_eq!(out["messages"][0]["role"], "user");
     }
 
+    /// Responses in, Responses out: the chat projection in the middle would
+    /// drop everything chat does not model, so the body must survive intact
+    /// apart from the two fields the gateway owns.
+    #[test]
+    fn request_translation_responses_to_responses_keeps_upstream_fields() {
+        let body = json!({
+            "model": "command-code/mock-model",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "hi"}]}],
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "previous_response_id": "resp_prev",
+            "text": {"format": {"type": "json_schema", "name": "x"}},
+            "reasoning": {"effort": "none", "summary": "auto"},
+            "stream": false
+        });
+        let out = translate_request_body(
+            Format::OpenAIResponses,
+            ProvFormat::OpenAIResponses,
+            &body,
+            "command-code/mock-model".into(),
+            true,
+        );
+        for key in ["store", "include", "previous_response_id", "text", "reasoning", "input"] {
+            assert_eq!(out[key], body[key], "{key} must survive the round trip");
+        }
+        // The gateway still owns these two.
+        assert_eq!(out["model"], "command-code/mock-model");
+        assert_eq!(out["stream"], true);
+    }
+
     #[test]
     fn request_translation_openai_to_gemini() {
         let body = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]});
@@ -4799,8 +4876,51 @@ mod tests {
         assert!(!chunk_has_tool_call(&json!({"usage": {"prompt_tokens": 1}})));
     }
 
-    /// A reasoning-only chunk is output: `reply_text_of` must see it, or the
-    /// pump would estimate a completion of 0 for a turn that did reason.
+    /// Command Code drops `reasoning.effort` on the chat endpoint, so a caller
+    /// that spoke Responses keeps that shape upstream. The narrowing matters:
+    /// only that provider, only that inbound shape, and only when the registry
+    /// has no stronger opinion of its own.
+    #[test]
+    fn responses_shape_is_kept_only_for_command_code_chat_configured() {
+        use crate::registry::Format as RegistryFormat;
+
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "command-code",
+                Format::OpenAIResponses,
+                RegistryFormat::OpenAI
+            ),
+            RegistryFormat::OpenAIResponses
+        );
+        // A chat-shaped caller keeps the chat endpoint.
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "command-code",
+                Format::OpenAI,
+                RegistryFormat::OpenAI
+            ),
+            RegistryFormat::OpenAI
+        );
+        // Other providers are untouched.
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "opencode",
+                Format::OpenAIResponses,
+                RegistryFormat::OpenAI
+            ),
+            RegistryFormat::OpenAI
+        );
+        // A registry that already says otherwise wins.
+        assert_eq!(
+            keep_responses_shape_for_command_code(
+                "command-code",
+                Format::OpenAIResponses,
+                RegistryFormat::Claude
+            ),
+            RegistryFormat::Claude
+        );
+    }
+
     /// Pins the pump's verdict, including the tool-call exemption: dropping
     /// `!sent_tool_call` would record a pure tool-call turn as a failure.
     #[test]
@@ -4822,6 +4942,8 @@ mod tests {
         assert!(!should_mark_empty_stream_failed(200, "", true));
     }
 
+    /// A reasoning-only chunk is output: `reply_text_of` must see it, or the
+    /// pump would estimate a completion of 0 for a turn that did reason.
     #[test]
     fn reasoning_only_chunks_are_not_empty_text() {
         let chunk = json!({

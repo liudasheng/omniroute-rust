@@ -259,6 +259,30 @@ async fn batches_get(
         .into_response()
 }
 
+/// The last upstream path the command-code mock routes were called on, so a
+/// test can assert which endpoint the gateway chose (not merely that it got a
+/// 200 from one of them).
+///
+/// Process-global, so command-code tests must not run concurrently with each
+/// other; there is one today and it is meant to stay that way.
+fn cc_last_path() -> &'static std::sync::Mutex<String> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+async fn cc_record_path(uri: axum::http::Uri, axum::Json(body): axum::Json<Value>) -> axum::Json<Value> {
+    *cc_last_path().lock().unwrap() = uri.path().to_string();
+    axum::Json(json!({
+        "id": "cc-1",
+        "object": if uri.path().ends_with("/responses") { "response" } else { "chat.completion" },
+        "created": 1,
+        "model": body.get("model").and_then(|m| m.as_str()).unwrap_or("mock-model"),
+        "output": [],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    }))
+}
+
 fn mock_router(seen: Seen) -> Router {
     Router::new()
         .route("/alpha/v1/chat/completions", post(alpha_chat))
@@ -277,6 +301,10 @@ fn mock_router(seen: Seen) -> Router {
         .route("/beta/v1/batches/{id}", get(batches_get))
         .route("/gemini/models/{m}", post(gemini_generate))
         .route("/claude/v1/messages", post(claude_messages))
+        // Command Code's Responses endpoint: the same recorder, so a test can
+        // tell which endpoint the gateway actually chose.
+        .route("/cc/v1/responses", post(cc_record_path))
+        .route("/cc/v1/chat/completions", post(cc_record_path))
         // the mock must accept the multi-MiB bodies the gateway forwards
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(seen)
@@ -2370,6 +2398,66 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         },
     );
     cfg
+}
+
+/// Command Code honours `reasoning.effort` only on `/responses`, so a caller
+/// that spoke the Responses shape must reach that endpoint rather than being
+/// projected down to chat. This asserts the wiring, not just the decision: the
+/// mock records the path it was called on.
+#[tokio::test]
+async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mock_base, _seen) = spawn_mock().await;
+    let mut cfg = test_config(&mock_base, vec![]);
+    cfg.credentials.insert(
+        "command-code".into(),
+        ProviderCredentials {
+            api_key: Some("k-cc".into()),
+            base_url: Some(format!("{mock_base}/cc/v1")),
+            model_list: vec!["mock-model".into()],
+            ..Default::default()
+        },
+    );
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let client = reqwest::Client::new();
+
+    // A Responses-shaped body (`input`, no `messages`) must stay Responses.
+    let resp = client
+        .post(format!("{gw}/v1/responses"))
+        .bearer_auth("test-key")
+        .json(&serde_json::json!({
+            "model": "command-code/mock-model",
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": "hi"}]}],
+            "reasoning": {"effort": "none"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "responses caller must be served");
+    assert!(
+        cc_last_path().lock().unwrap().ends_with("/responses"),
+        "a Responses caller must reach the Responses endpoint, got {}",
+        cc_last_path().lock().unwrap()
+    );
+
+    // A chat-shaped caller keeps the chat endpoint.
+    let resp = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("test-key")
+        .json(&serde_json::json!({
+            "model": "command-code/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "chat caller must be served");
+    assert!(
+        cc_last_path().lock().unwrap().ends_with("/chat/completions"),
+        "a chat caller must keep the chat endpoint, got {}",
+        cc_last_path().lock().unwrap()
+    );
 }
 
 fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {
