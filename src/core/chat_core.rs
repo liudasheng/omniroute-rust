@@ -3518,6 +3518,47 @@ fn append_reply_text(out: &mut String, v: Option<&Value>) {
     }
 }
 
+/// A stream that delivered neither text nor a tool call left the client with a
+/// finished turn and nothing in it.
+fn stream_reply_is_empty(reply_text: &str, sent_tool_call: bool) -> bool {
+    reply_text.is_empty() && !sent_tool_call
+}
+
+/// Should an empty stream be recorded as a failed reply?
+///
+/// Only a stream that ended for no stated reason is re-judged. A status set
+/// earlier already explains the end (499 for a client that left, 502 for a
+/// transport error), and blaming the upstream for a caller's disconnect would
+/// poison combo-health with a failure the provider never caused.
+fn should_mark_empty_stream_failed(status: u16, reply_text: &str, sent_tool_call: bool) -> bool {
+    status == 200 && stream_reply_is_empty(reply_text, sent_tool_call)
+}
+
+/// Does this stream chunk carry a tool call? Tool calls are output even
+/// though they contribute no reply text, so the empty-reply check must see
+/// them.
+///
+/// The holders match [`value_has_output`] (`choices[].tool_calls` included);
+/// only the OpenAI shape is inspected because the pump sees chunks after
+/// translation, so a provider-native shape (Anthropic `tool_use`, a Responses
+/// `function_call` item) has already been projected.
+fn chunk_has_tool_call(value: &Value) -> bool {
+    let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    choices.iter().any(|choice| {
+        [choice.get("message"), choice.get("delta"), Some(choice)]
+            .into_iter()
+            .flatten()
+            .any(|holder| {
+                holder
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|calls| !calls.is_empty())
+            })
+    })
+}
+
 /// Concatenate every text/reasoning/tool-argument string in a reply, so the
 /// estimate reflects what was actually produced.
 ///
@@ -3795,6 +3836,9 @@ fn stream_response_pump(
         let mut got_first = false;
         let mut usage = crate::state::TokenUsage::default();
         let mut reply_text = String::new();
+        // A reply may carry only a tool call; that is output too, so the
+        // emptiness check below must not call it a failed turn.
+        let mut sent_tool_call = false;
         // 200 until something proves otherwise. A mid-stream transport error
         // used to leave this at 200, so a stream that died halfway was logged
         // as a success and the combo-health page counted it as one.
@@ -3850,6 +3894,9 @@ fn stream_response_pump(
                                 usage = u;
                             }
                             reply_text.push_str(&reply_text_of(&chunk));
+                            if !sent_tool_call && chunk_has_tool_call(&chunk) {
+                                sent_tool_call = true;
+                            }
                             for frame in down.emit(&chunk) {
                                 if tx.send(Ok(frame)).await.is_err() {
                                     upstream_status = 499;
@@ -3872,6 +3919,22 @@ fn stream_response_pump(
                     break;
                 }
             }
+        }
+
+        // A stream that carried no output at all is not a success, even though
+        // the upstream answered 200 and closed cleanly: the client would get a
+        // finished turn with nothing in it, and the log would show a healthy
+        // `0|0` row that hides the failure. The non-streaming path already
+        // fails such a reply; the pump must record the same verdict. It cannot
+        // fall back any more (the response body is already committed to the
+        // client), so the status is what carries the truth to the log and the
+        // combo-health view.
+        if should_mark_empty_stream_failed(upstream_status, &reply_text, sent_tool_call) {
+            upstream_status = 502;
+            tracing::warn!(
+                model = %request_model, provider = %provider,
+                "upstream stream produced no output; recording it as a failed reply"
+            );
         }
 
         // Always close the downstream stream in the inbound format:
@@ -4712,6 +4775,59 @@ mod tests {
         let mut body = json!({"stream": true, "stream_options": {"include_usage": true}});
         sanitize_non_stream_options(&mut body, ProvFormat::OpenAI);
         assert!(body.get("stream_options").is_some());
+    }
+
+    /// The pump calls a stream with no text and no tool call a failed turn.
+    /// Tool calls carry no reply text, so they must be detected structurally or
+    /// a pure tool-call turn would be recorded as a failure.
+    #[test]
+    fn tool_calls_are_output_even_without_text() {
+        assert!(chunk_has_tool_call(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}
+            ]}}]
+        })));
+        assert!(chunk_has_tool_call(&json!({
+            "choices": [{"message": {"tool_calls": [{"id": "c1"}]}}]
+        })));
+        assert!(!chunk_has_tool_call(&json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": []}}]
+        })), "an empty array is not a call");
+        assert!(!chunk_has_tool_call(&json!({
+            "choices": [{"index": 0, "delta": {"content": "hi"}}]
+        })));
+        assert!(!chunk_has_tool_call(&json!({"usage": {"prompt_tokens": 1}})));
+    }
+
+    /// A reasoning-only chunk is output: `reply_text_of` must see it, or the
+    /// pump would estimate a completion of 0 for a turn that did reason.
+    /// Pins the pump's verdict, including the tool-call exemption: dropping
+    /// `!sent_tool_call` would record a pure tool-call turn as a failure.
+    #[test]
+    fn a_stream_is_empty_only_without_text_and_without_a_tool_call() {
+        assert!(stream_reply_is_empty("", false));
+        assert!(!stream_reply_is_empty("hi", false));
+        assert!(!stream_reply_is_empty("", true), "a tool call is output");
+        assert!(!stream_reply_is_empty("hi", true));
+    }
+
+    /// The guard exists so a caller-caused disconnect keeps its 499 instead of
+    /// being re-labelled as an upstream failure.
+    #[test]
+    fn an_empty_stream_only_fails_when_nothing_else_explains_the_end() {
+        assert!(should_mark_empty_stream_failed(200, "", false));
+        assert!(!should_mark_empty_stream_failed(499, "", false), "client left");
+        assert!(!should_mark_empty_stream_failed(502, "", false), "transport error");
+        assert!(!should_mark_empty_stream_failed(200, "hi", false));
+        assert!(!should_mark_empty_stream_failed(200, "", true));
+    }
+
+    #[test]
+    fn reasoning_only_chunks_are_not_empty_text() {
+        let chunk = json!({
+            "choices": [{"index": 0, "delta": {"reasoning_content": "thinking..."}}]
+        });
+        assert!(!reply_text_of(&chunk).is_empty());
     }
 
     /// The estimator must see every output `value_has_output` accepts, or the
