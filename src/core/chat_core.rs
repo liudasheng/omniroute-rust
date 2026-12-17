@@ -450,19 +450,29 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // the terminal status must then blame the size the client can act on
     // instead of reporting a rate limit it cannot.
     let mut window_pruned: usize = 0;
+    // Candidate resolution has already dropped what the size says cannot fit
+    // (and kept the unfiltered chain when nothing did). What happens here is
+    // only diagnosis and ordering: the estimate is a character heuristic,
+    // measured wrong in both directions (CJK at 0.58 of the real count, a
+    // base64 image at 148×), so it must not remove the last candidate and
+    // turn a recoverable refusal into "model not found".
     if prompt_context > 0 || requested_output > 0 {
-        candidates.retain(|candidate| {
+        for candidate in &candidates {
             let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
             let required = combo::candidate_required_context_tokens(prompt_context, requested_output, caps.max_output_tokens);
-            if caps.context_window >= required {
-                true
-            } else {
+            if caps.context_window < required {
                 window_pruned += 1;
                 smallest_window = Some(smallest_window.map_or(caps.context_window, |w: i64| w.max(caps.context_window)));
                 smallest_required = smallest_required.max(required);
-                false
             }
-        });
+        }
+        // Oversized requests start at the roomiest candidate, so the attempt
+        // most likely to be served is the one made first.
+        if window_pruned > 0 {
+            candidates.sort_by_key(|candidate| {
+                std::cmp::Reverse(state.capabilities_for_model(&candidate.provider, &candidate.model).context_window)
+            });
+        }
     }
     if candidates.is_empty() {
         // A model that exists but cannot hold this request is a context-size
@@ -1093,8 +1103,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         completion_tokens: 0,
         stream: req.stream,
     });
-    let mut resp: axum::response::Response =
-        ApiError { status, message, ..ApiError::new(status, "") }.into();
+    // Keep the terminal verdict's own code: a context refusal is only
+    // recoverable if the client can read `context_length_exceeded` and compact,
+    // and a generic `bad_request` for the same status makes it give up.
+    let terminal_code = terminal.as_ref().map(|e| e.code.clone()).unwrap_or_default();
+    let mut resp: axum::response::Response = ApiError {
+        status,
+        message,
+        code: if terminal_code.is_empty() {
+            crate::errors::error_type_for(status).1.to_string()
+        } else {
+            terminal_code
+        },
+        ..ApiError::new(status, "")
+    }
+    .into();
     if retry_after_ms > 0 {
         // Seconds-remaining hint so clients wait out a cooldown/open breaker
         // instead of treating the combo failure as permanent.
@@ -1367,19 +1390,17 @@ fn request_prompt_tokens(body: &Value) -> i64 {
     crate::compression::estimate_message_tokens(body).max(text_tokens(body, None))
 }
 
-/// Prompt size judged against a model's window: the raw estimate with a
-/// safety margin, over the full serialized request.
+/// Prompt size judged against a model's window, over the full serialized
+/// request.
 ///
-/// `estimate_tokens` counts UTF-16 units at 4 per token, which undercounts
-/// CJK, code identifiers and tool-call payloads by roughly a third — and
-/// `request_prompt_tokens` does not count tool definitions or call arguments
-/// at all. Judged raw, a request that really needs more than the window
-/// passes the gateway's own fit test, hits the upstream, and comes back as a
-/// bare "Invalid request" the client cannot recover from. The margin makes
-/// the fit test fail closed (a recoverable context error) instead.
+/// Uses DeepSeek's published per-character ratios (0.3 per English character,
+/// 0.6 per Chinese one), which already run above what the upstream reports, so
+/// no extra margin is applied. Binary payloads are charged per item: counting
+/// a base64 image as text overstates the request by two orders of magnitude
+/// and prunes candidates that would have served it.
 fn conservative_prompt_tokens(body: &Value) -> i64 {
-    let base = crate::compression::estimate_body_tokens(body).max(request_prompt_tokens(body));
-    base.saturating_mul(13) / 10
+    crate::compression::estimate::estimate_value_tokens_official(body)
+        .max(request_prompt_tokens(body))
 }
 
 /// An upstream refusal that only says "Invalid request" — no field, no
@@ -3115,8 +3136,12 @@ async fn try_candidate(
             // self-contradictory "estimated 1 tokens is larger than the 0
             // token context window".
             let window = state.capabilities_for_model(&cand.provider, &cand.model).context_window;
+            // The upstream is the authority that the request did not fit, so
+            // keep the reported size above the window even when the estimate
+            // came in under it: "estimated 900k is larger than 1M" reads as a
+            // bug to whoever has to act on it.
             return TryResult::Next(ApiError::context_window_exceeded(
-                estimate,
+                estimate.max(window + 1),
                 window,
                 &cand.model,
             ));
@@ -5272,10 +5297,41 @@ mod context_refusal_tests {
         let small = json!({"messages": [{"role": "user", "content": "hello"}]});
         assert!(conservative_prompt_tokens(&small) > request_prompt_tokens(&small));
         assert!(conservative_prompt_tokens(&small) < 1_000);
-        // A long conversation's conservative size must clear the raw one by
-        // the margin, so the fit test fails closed before the upstream does.
+        // A long conversation's conservative size must still clear the raw
+        // one, so the fit test fails closed before the upstream does.
         let long = json!({"messages": [{"role": "user", "content": "x".repeat(400_000)}]});
-        assert!(conservative_prompt_tokens(&long) >= request_prompt_tokens(&long) * 13 / 10);
+        assert!(conservative_prompt_tokens(&long) >= request_prompt_tokens(&long));
+    }
+
+    /// An image is billed by the upstream in tens of tokens, not in thousands
+    /// of base64 characters: charging its length rejects requests that fit.
+    #[test]
+    fn image_payload_is_charged_by_count_not_by_base64_length() {
+        use super::conservative_prompt_tokens;
+        use crate::compression::estimate::IMAGE_TOKEN_COST;
+        use serde_json::json;
+        // `images` pictures of `n` base64 characters each.
+        let body = |images: usize, n: usize| {
+            let mut content = vec![json!({"type": "text", "text": "what is this?"})];
+            for _ in 0..images {
+                content.push(json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:image/png;base64,{}", "A".repeat(n))},
+                }));
+            }
+            json!({"messages": [{"role": "user", "content": content}]})
+        };
+        assert_eq!(
+            conservative_prompt_tokens(&body(1, 1_000)),
+            conservative_prompt_tokens(&body(1, 100_000)),
+            "base64 length must not move the estimate"
+        );
+        let with_image = conservative_prompt_tokens(&body(1, 100_000))
+            - conservative_prompt_tokens(&body(0, 0));
+        assert!(
+            (IMAGE_TOKEN_COST..IMAGE_TOKEN_COST + 100).contains(&with_image),
+            "one image cost {with_image}"
+        );
     }
 
     #[test]

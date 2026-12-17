@@ -27,6 +27,18 @@ async fn openai_chat(
     *seen.lock().unwrap() = Some(body.clone());
     let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("?").to_string();
+    // One id stands for an upstream that refuses the prompt as too large; no
+    // other test requests it, so the shared mock stays deterministic.
+    if model == "refusal-model" {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": {
+                "message": "This model's maximum context length is 262144 tokens",
+                "type": "invalid_request_error"
+            }})),
+        )
+            .into_response();
+    }
     if stream {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
         let chunks = vec![
@@ -4886,25 +4898,27 @@ async fn an_unsupported_attachment_is_not_reported_as_a_missing_model() {
     assert!(text.contains("PDF"), "the error must name the attachment: {body}");
 }
 
-/// A request that fits no candidate's context window is a context-size error,/// A request that fits no candidate's context window is a context-size error,
+/// A request that fits no candidate's context window is a context-size error,
 /// not `404 model_not_found`: the misleading 404 made agent clients drop the
 /// turn instead of compacting the conversation and retrying.
 #[tokio::test]
 async fn over_context_window_is_not_model_not_found() {
-    let (mock_base, _seen) = spawn_mock().await;
+    let (mock_base, seen) = spawn_mock().await;
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
-
     // mock-model resolves to the 262144-token default window; ~300k tokens of
     // text overflow it while staying far below the body cap.
     let resp = post_json(
         &format!("{gw}/v1/chat/completions"),
         Some("test-key"),
         json!({
-            "model": "openai-compatible-beta/mock-model",
+            "model": "openai-compatible-beta/refusal-model",
             "messages": [{"role": "user", "content": "z".repeat(1_200_000)}]
         }),
     )
     .await;
+    // The upstream is the authority on whether the request fit: the gateway's
+    // own estimate is a character heuristic and must not decide alone.
+    assert!(seen.lock().unwrap().is_some(), "the upstream must have been tried");
     assert_eq!(resp.status(), 400);
     let e = resp.json::<Value>().await.unwrap();
     assert_eq!(e["error"]["code"], "context_length_exceeded");
@@ -4971,12 +4985,14 @@ async fn oversized_client_max_tokens_is_clamped_per_candidate() {
     let upstream = seen.lock().unwrap().clone().expect("upstream saw the request");
     assert_eq!(upstream["max_tokens"], 4_096);
 
-    // The prompt alone still overflows: the context-size error survives.
+    // The prompt alone still overflows every candidate: the request is still
+    // sent (the estimate is not the authority) and the upstream's refusal is
+    // reported as a context-size error the client can act on.
     let resp = post_json(
         &format!("{gw}/v1/chat/completions"),
         Some("test-key"),
         json!({
-            "model": "openai-compatible-beta/mock-model",
+            "model": "openai-compatible-beta/refusal-model",
             "messages": [{"role": "user", "content": "z".repeat(1_200_000)}],
             "max_tokens": 384_000
         }),
