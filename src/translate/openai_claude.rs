@@ -286,7 +286,12 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
         .unwrap_or(json!({}));
     let message = choice.get("message").cloned().unwrap_or(json!({}));
     let mut blocks: Vec<Value> = Vec::new();
-    if let Some(reasoning) = message.get("reasoning_content").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .and_then(|v| v.as_str())
+        .or_else(|| message.get("reasoning").and_then(|v| v.as_str()))
+        .filter(|v| !v.is_empty())
+    {
         blocks.push(json!({"type": "thinking", "thinking": reasoning}));
     }
     if let Some(text) = message.get("content").and_then(|c| c.as_str()) {
@@ -691,6 +696,22 @@ mod tests {
         assert_eq!(cl["stop_reason"], "tool_use");
         assert_eq!(cl["usage"]["input_tokens"], 10);
         assert_eq!(cl["usage"]["output_tokens"], 5);
+    }
+
+    /// The thinking delta may arrive as `reasoning` rather than
+    /// `reasoning_content`; the Anthropic shape must still see a thinking block.
+    #[test]
+    fn a_reasoning_message_becomes_a_thinking_block() {
+        let oai = json!({
+            "id": "chatcmpl-1",
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "finish_reason": "length", "message": {
+                "role": "assistant", "content": "", "reasoning": "thought"
+            }}]
+        });
+        let cl = openai_response_to_claude(&oai, "gpt-4o");
+        assert_eq!(cl["content"][0]["type"], "thinking");
+        assert_eq!(cl["content"][0]["thinking"], "thought");
     }
 
     #[test]

@@ -372,7 +372,14 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
         _ => None,
     };
     let mut output: Vec<Value> = Vec::new();
-    if let Some(reasoning) = message.get("reasoning_content").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+    // Reasoning arrives under either name; the gateway already counts both,
+    // so the Responses shape must carry them through too.
+    let reasoning = message
+        .get("reasoning_content")
+        .and_then(|v| v.as_str())
+        .or_else(|| message.get("reasoning").and_then(|v| v.as_str()))
+        .filter(|v| !v.is_empty());
+    if let Some(reasoning) = reasoning {
         output.push(json!({
             "type": "reasoning",
             "id": "rs_0",

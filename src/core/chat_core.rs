@@ -3494,7 +3494,7 @@ fn value_has_output(value: &Value) -> bool {
         for choice in choices {
             for holder in [choice.get("message"), choice.get("delta"), Some(choice)] {
                 let Some(obj) = holder.and_then(|h| h.as_object()) else { continue };
-                for key in ["content", "reasoning_content", "tool_calls", "text"] {
+                for key in ["content", "reasoning_content", "reasoning", "tool_calls", "text"] {
                     match obj.get(key) {
                         Some(Value::String(v)) if !v.is_empty() => return true,
                         Some(Value::Array(v)) if !v.is_empty() => return true,
@@ -3727,6 +3727,11 @@ fn reply_text_of(value: &Value) -> String {
                 let Some(obj) = holder.and_then(|h| h.as_object()) else { continue };
                 append_reply_text(&mut out, obj.get("content"));
                 append_reply_text(&mut out, obj.get("reasoning_content"));
+                // Some providers name the thinking delta `reasoning`, the
+                // field `CompletionAccumulator` already reads. Without it a
+                // reasoning-only turn looks like empty text and is estimated
+                // at 0 completion tokens.
+                append_reply_text(&mut out, obj.get("reasoning"));
                 if let Some(tcs) = obj.get("tool_calls").and_then(|t| t.as_array()) {
                     for tc in tcs {
                         append_reply_text(&mut out, tc.pointer("/function/name"));
@@ -3760,14 +3765,18 @@ fn upstream_content_is_empty(value: &Value) -> bool {
                 return false;
             }
             // A reasoning model can spend its whole budget thinking and return
-            // only `reasoning_content` (finish_reason `length`): the upstream
-            // answered, so this is not an empty reply.
-            if msg
-                .and_then(|m| m.get("reasoning_content"))
-                .and_then(|r| r.as_str())
-                .is_some_and(|r| !r.is_empty())
-            {
-                return false;
+            // only reasoning (finish_reason `length`): the upstream answered,
+            // so this is not an empty reply. Both field names are in the wild,
+            // and `value_has_output` already counts either.
+            let has_reasoning = |m: &Value, key: &str| {
+                m.get(key)
+                    .and_then(|r| r.as_str())
+                    .is_some_and(|r| !r.is_empty())
+            };
+            if let Some(m) = msg {
+                if has_reasoning(m, "reasoning_content") || has_reasoning(m, "reasoning") {
+                    return false;
+                }
             }
             if let Some(content) = msg.and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
                 return content.is_empty();
@@ -5158,6 +5167,38 @@ mod tests {
             "choices": [{"index": 0, "delta": {"reasoning_content": "thinking..."}}]
         });
         assert!(!reply_text_of(&chunk).is_empty());
+
+        // Some providers name the thinking delta `reasoning`, the field the
+        // accumulator already reads; it must reach the estimate too, or the
+        // turn is reported with 0 completion tokens.
+        let bare = json!({
+            "choices": [{"index": 0, "delta": {"reasoning": "thinking..."}}]
+        });
+        assert!(
+            !reply_text_of(&bare).is_empty(),
+            "a `reasoning` delta is output"
+        );
+        assert!(value_has_output(&bare), "a `reasoning` delta is output");
+
+        // The real shape: an empty `content` next to `reasoning`. The empty
+        // check must not short-circuit past the reasoning and call this a
+        // silent reply.
+        let reply = json!({
+            "choices": [{"message": {"content": "", "reasoning": "thought"},
+                         "finish_reason": "length"}]
+        });
+        // The production condition is an OR: either side being true sends the
+        // reply to fallback, so both must be false.
+        assert!(
+            !(upstream_content_is_empty(&reply) || !value_has_output(&reply)),
+            "a reasoning-only reply is not empty"
+        );
+        // And the estimate it feeds is non-zero.
+        let usage = synthesized_usage(
+            &json!({"messages": [{"role": "user", "content": "hi"}]}),
+            &reply_text_of(&reply),
+        );
+        assert!(usage.completion > 0, "completion must not be estimated at 0");
     }
 
     /// The estimator must see every output `value_has_output` accepts, or the

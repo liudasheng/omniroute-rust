@@ -60,7 +60,13 @@ impl OpenaiToClaudeStream {
 
         if let Some(choice) = chunk.pointer("/choices/0") {
             let delta = choice.get("delta").cloned().unwrap_or(json!({}));
-            if let Some(reasoning) = delta.get("reasoning_content").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+            // Reasoning deltas arrive under either name; the accumulator and
+            // the empty-reply check already accept both, so a Claude client
+            // must see them too.
+            let thinking = delta.get("reasoning_content").and_then(|v| v.as_str())
+                .or_else(|| delta.get("reasoning").and_then(|v| v.as_str()))
+                .filter(|v| !v.is_empty());
+            if let Some(reasoning) = thinking {
                 let idx = if self.reasoning_started {
                     self.reasoning_index
                 } else if self.has_text_block {
@@ -510,6 +516,21 @@ mod tests {
         };
         let c = t.translate(&stop);
         assert_eq!(c[0]["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    /// A `reasoning` delta (no `_content` suffix) must reach a Claude client
+    /// too: the gateway already counts it as output and the accumulator reads
+    /// it, so dropping it here would hide thinking the model did produce.
+    #[test]
+    fn a_reasoning_delta_reaches_claude_clients() {
+        let mut to_claude = OpenaiToClaudeStream::new();
+        let events = to_claude.translate(&chunk(json!({"reasoning": "plan"}), None), false);
+        assert!(
+            events.iter().any(|(name, value)| {
+                name == "content_block_delta" && value["delta"]["thinking"] == "plan"
+            }),
+            "the reasoning delta must surface as thinking: {events:?}"
+        );
     }
 
     #[test]
