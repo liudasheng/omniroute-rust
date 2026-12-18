@@ -381,7 +381,19 @@ pub async fn fetch_probe(
     match probe.shape() {
         crate::usage_probe::UsageShape::Windowed => {
             let parsed = if provider == "command-code" {
-                parse_command_code_credits(&url, &body)
+                let mut usage = parse_command_code_credits(&url, &body);
+                if let Some(usage) = usage.as_mut() {
+                    // The credits payload has no monthly window, only what is
+                    // left; the period spend comes from the summary endpoint.
+                    // Together they give the same used/cap picture the other
+                    // providers report directly.
+                    let monthly_pool = body
+                        .get("credits")
+                        .and_then(|c| c.get("monthlyCredits"))
+                        .and_then(Value::as_f64);
+                    usage.monthly = command_code_monthly(client, base, key, monthly_pool).await;
+                }
+                usage
             } else {
                 parse_usage(provider, &url, &body)
             };
@@ -442,6 +454,73 @@ pub async fn fetch(client: &reqwest::Client, provider: &str, base: &str, key: &s
     }
     let body: Value = serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))?;
     parse_usage(provider, &url, &body).ok_or_else(|| "usage payload carried no window".to_string())
+}
+
+/// The monthly window, reconstructed from the period spend and what is left.
+///
+/// Neither number alone is the window: the summary reports credits consumed in
+/// the billing period and the credits payload reports what is left of the
+/// monthly pool, so their sum is the period's ceiling. Only the monthly pool
+/// counts -- purchased and free credits are separate pools and would make the
+/// window look larger than it is. Best effort: any failure just leaves the
+/// window out rather than failing the whole reading.
+async fn command_code_monthly(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    remaining: Option<f64>,
+) -> Option<Window> {
+    let remaining = remaining?;
+    let url = format!("{}/alpha/usage/summary", command_code_origin(base));
+    let response = client
+        .get(&url)
+        .header("authorization", format!("Bearer {key}"))
+        .header("accept", "application/json")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    let spent = body.get("totalMonthlyCredits").and_then(Value::as_f64)?;
+    let cap = spent + remaining;
+    if cap <= 0.0 {
+        return None;
+    }
+    let used_percent = ((spent / cap) * 100.0).clamp(0.0, 100.0);
+    Some(Window {
+        status: if used_percent >= 100.0 { "rate-limited".into() } else { "ok".into() },
+        used_percent,
+        // The period end is the window's real reset: without it an exhausted
+        // month would only block for the short default and be retried every
+        // couple of minutes until the next refresh.
+        resets_at_ms: command_code_period_end(client, base, key).await,
+    })
+}
+
+/// End of the current billing period, when the subscription reports one.
+async fn command_code_period_end(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+) -> Option<u128> {
+    let url = format!("{}/alpha/billing/subscriptions", command_code_origin(base));
+    let response = client
+        .get(&url)
+        .header("authorization", format!("Bearer {key}"))
+        .header("accept", "application/json")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    let end = body.get("data")?.get("currentPeriodEnd")?.as_str()?;
+    parse_iso_ms(end)
 }
 
 /// The host root of a Command Code base URL (`.../provider/v1` → `...`).
@@ -920,15 +999,32 @@ mod tests {
     async fn fetch_probe_parses_command_code_credits() {
         use axum::{routing::get, Router};
 
-        let app = Router::new().route(
-            "/alpha/billing/credits",
-            get(|| async {
-                axum::Json(serde_json::json!({
-                    "credits": {"monthlyCredits": 5},
-                    "windowLimits": {"fiveHour": {"used": 7, "cap": 14, "exceeded": false}}
-                }))
-            }),
-        );
+        let app = Router::new()
+            .route(
+                "/alpha/billing/credits",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        // A purchased pool too: the monthly window must use
+                        // the monthly pool alone, not the summed balance.
+                        "credits": {"monthlyCredits": 30, "purchasedCredits": 20},
+                        "windowLimits": {"fiveHour": {"used": 7, "cap": 14, "exceeded": false}}
+                    }))
+                }),
+            )
+            .route(
+                "/alpha/usage/summary",
+                get(|| async {
+                    axum::Json(serde_json::json!({"totalMonthlyCredits": 10}))
+                }),
+            )
+            .route(
+                "/alpha/billing/subscriptions",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "data": {"currentPeriodEnd": "2027-01-11T12:00:00.000Z"}
+                    }))
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/provider/v1", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -941,7 +1037,54 @@ mod tests {
             .await
             .expect("credits payload parses");
         assert_eq!(usage.provider, "command-code");
-        assert_eq!(usage.balance, Some(5.0));
+        assert_eq!(usage.balance, Some(50.0), "the balance still sums every pool");
+        assert!((usage.rolling.unwrap().used_percent - 50.0).abs() < 0.01);
+        // 10 spent of a 10 + 30 period: a quarter used. Summing in the
+        // purchased pool would give 10/60 instead.
+        let monthly = usage.monthly.expect("monthly window reconstructed");
+        assert!((monthly.used_percent - 25.0).abs() < 0.01, "{monthly:?}");
+        // A literal expectation, so a change in the ISO parsing cannot hide
+        // behind comparing the parser with itself.
+        assert_eq!(
+            monthly.resets_at_ms,
+            Some(1_799_668_800_000),
+            "the period end is the window's reset"
+        );
+    }
+
+    /// A failing summary endpoint must cost only the monthly window: the rest
+    /// of the reading still lands.
+    #[tokio::test]
+    async fn a_failed_summary_only_drops_the_monthly_window() {
+        use axum::{routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/alpha/billing/credits",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "credits": {"monthlyCredits": 30},
+                        "windowLimits": {"fiveHour": {"used": 7, "cap": 14, "exceeded": false}}
+                    }))
+                }),
+            )
+            .route(
+                "/alpha/usage/summary",
+                get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/provider/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let probe = crate::usage_probe::probe_for("command-code").expect("probe registered");
+        let usage = super::fetch_probe(&client, probe, "command-code", &base, "k")
+            .await
+            .expect("the credits reading still parses");
+        assert!(usage.monthly.is_none());
+        assert_eq!(usage.balance, Some(30.0));
         assert!((usage.rolling.unwrap().used_percent - 50.0).abs() < 0.01);
     }
 
