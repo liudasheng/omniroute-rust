@@ -359,6 +359,40 @@ function toast(msg, ok = true) {
   t.style.opacity = 1; setTimeout(() => (t.style.opacity = 0), 2400);
 }
 
+// A copy's toast must say whether it worked: the color alone is easy to miss
+// and useless where the copy silently failed (an insecure context, a denied
+// permission).
+function copyToast(ok, success, failure) { toast(ok ? success : failure, ok); }
+
+// The dashboard is usually reached over plain HTTP on a LAN address, where
+// `navigator.clipboard` is undefined (it exists only in a secure context), so
+// every copy button must fall back to the legacy selection-based copy.
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { /* the legacy path may still work */ }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-1000px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  const previous = document.activeElement;
+  let ok = false;
+  try {
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    ok = document.execCommand('copy');
+  } catch (_) {
+    ok = false;
+  } finally {
+    ta.remove();
+    try { if (previous && previous.focus) previous.focus(); } catch (_) { /* focus is cosmetic */ }
+  }
+  return ok;
+}
+
 // ── pages ──
 PAGES.home = {
   title: 'Home',
@@ -594,8 +628,8 @@ PAGES.endpoints = {
     $('ep-test').href = v.active.public + '/models';
     document.querySelectorAll('[data-copy-el]').forEach((b) => b.addEventListener('click', async (e) => {
       e.preventDefault();
-      await navigator.clipboard.writeText($(b.dataset.copyEl).textContent);
-      toast(cw('copied', 'copied'));
+      const ok = await copyText($(b.dataset.copyEl).textContent);
+      copyToast(ok, cw('copied', 'copied'), cw('copyFailed', 'copy failed'));
     }));
 
     const tunnels = v.tunnels || [];
@@ -644,8 +678,8 @@ PAGES.endpoints = {
         }).join('')}
       </div>`).join('');
     document.querySelectorAll('[data-copy-path]').forEach((b) => b.addEventListener('click', async () => {
-      await navigator.clipboard.writeText($('ep-base').textContent.replace('/v1', '') + b.dataset.copyPath);
-      toast(cw('copied', 'copied'));
+      const ok = await copyText($('ep-base').textContent.replace('/v1', '') + b.dataset.copyPath);
+      copyToast(ok, cw('copied', 'copied'), cw('copyFailed', 'copy failed'));
     }));
 
     $('ep-vscode-note').textContent = v.vscodeAlias.implemented
@@ -780,7 +814,7 @@ PAGES.apikeys = {
       $('key-rows').querySelectorAll('button[data-act]').forEach((b) => b.addEventListener('click', async () => {
         const id = b.dataset.id;
         const act = b.dataset.act;
-        if (act === 'copy') { await navigator.clipboard.writeText(id); toast('id copied'); return; }
+        if (act === 'copy') { const ok = await copyText(id); copyToast(ok, 'id copied', 'copy failed'); return; }
         if (act === 'rotate') {
           if (!confirm(aw('rotateConfirm', 'Issue a new secret for this key?'))) return;
           const v = await api('/v1/api-keys/' + id + '/rotate', { method: 'POST' });
@@ -808,7 +842,7 @@ PAGES.apikeys = {
             code.style.cursor = 'pointer';
             code.title = aw('copyHint', 'click to copy');
             code.addEventListener('click', () => {
-              navigator.clipboard?.writeText(v.key).then(() => toast(cw('copied', 'copied'))).catch(() => {});
+              copyText(v.key).then((ok) => copyToast(ok, cw('copied', 'copied'), cw('copyFailed', 'copy failed')));
             });
             icon.textContent = 'lock_open';
             b.dataset.shown = 'true';
@@ -1576,8 +1610,8 @@ PAGES.providers = {
             await reloadConnections(); openDetailRefresh(pid);
           }));
           $('pv-m-grid').querySelectorAll('[data-mcopy]').forEach((b) => b.addEventListener('click', async () => {
-            await navigator.clipboard.writeText(b.dataset.mcopy);
-            toast(cw('copied', 'copied'));
+            const ok = await copyText(b.dataset.mcopy);
+            copyToast(ok, cw('copied', 'copied'), cw('copyFailed', 'copy failed'));
           }));
           $('pv-m-grid').querySelectorAll('[data-mtest]').forEach((b) => b.addEventListener('click', async () => {
             const [cid, ...rest] = b.dataset.mtest.split('|');
@@ -2355,7 +2389,7 @@ PAGES.combos = {
         const combo = combos.find((c) => c.id === id);
         row.querySelectorAll('[data-act]').forEach((el) => {
           const act = el.dataset.act;
-          if (act === 'copy') el.addEventListener('click', async (e) => { e.stopPropagation(); await navigator.clipboard.writeText(combo.name); toast(cw('copied', 'copied')); });
+          if (act === 'copy') el.addEventListener('click', async (e) => { e.stopPropagation(); const ok = await copyText(combo.name); copyToast(ok, cw('copied', 'copied'), cw('copyFailed', 'copy failed')); });
           if (act === 'run') el.addEventListener('click', (e) => { e.stopPropagation(); runTest(combo); });
           if (act === 'detail') el.addEventListener('click', (e) => { e.stopPropagation(); openDetail(combo); });
           if (act === 'dup') el.addEventListener('click', (e) => { e.stopPropagation(); openBuilder({ ...combo, id: '', name: combo.name + '-copy' }); });

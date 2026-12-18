@@ -3825,6 +3825,16 @@ async fn dashboard_shell_served() {
     // deterministic per-item icon accents (sidebarVisibility.ts port)
     assert!(js.contains("iconAccent"), "icon accent helper");
     assert!(js.contains("dataset.theme"), "theme toggle");
+    // Every copy button goes through the one helper that survives plain HTTP,
+    // where `navigator.clipboard` does not exist (not a secure context).
+    assert!(js.contains("async function copyText"), "copy helper");
+    assert!(js.contains("document.execCommand('copy')"), "copy falls back off a secure context");
+    let code_lines: Vec<&str> = js.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+    assert_eq!(
+        code_lines.iter().filter(|line| line.contains("navigator.clipboard.writeText")).count(),
+        1,
+        "only the copy helper may touch the secure-context API"
+    );
 
     // shell chrome parity: sidebar search + service actions, topbar page header + quick nav
     for id in [
