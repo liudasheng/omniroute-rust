@@ -768,16 +768,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         break (account, result);
                     };
                     let subscription = crate::oauth::is_subscription_provider(&cand.provider);
+                    // A 429 is an account's verdict, not the model's: when
+                    // the provider has another account, that one may still
+                    // have quota, so rotate instead of giving the candidate up.
+                    let other_accounts_wait = err.status == 429
+                        && state.accounts_for(&cand.provider).len() > 1;
                     let quota_retry = is_account_quota_refusal(cand, err)
-                        || (subscription && err.status == 429);
+                        || (subscription && err.status == 429)
+                        || other_accounts_wait;
                     let auth_retry = subscription && matches!(err.status, 401 | 403);
                     if !quota_retry && !auth_retry {
                         break (account, result);
                     }
                     if quota_retry {
-                        state.circuits.record_account_model_failure(
+                        state.circuits.record_account_model_failure_with_hint(
                             &cand.provider, &cand.model, &circuit_key,
-                            FailureKind::RateLimit, entry.is_local,
+                            FailureKind::RateLimit, entry.is_local, err.declared_wait,
                         );
                     } else {
                         state.circuits.record_failure(&circuit_key,
@@ -938,20 +944,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // Cool the *model*, never the provider: the siblings of
                         // this id may still have quota, and freezing the whole
                         // family is what made a healthy tier look exhausted.
-                        state.circuits.record_model_failure(
+                        state.circuits.record_model_failure_with_hint(
                             &cand.provider,
                             &cand.model,
                             kind,
                             entry.is_local,
+                            err.declared_wait,
                         );
                         // Also scope it to the account that actually saw the
                         // rejection, so its siblings are not parked with it.
-                        state.circuits.record_account_model_failure(
+                        state.circuits.record_account_model_failure_with_hint(
                             &cand.provider,
                             &cand.model,
                             &circuit_key,
                             kind,
                             entry.is_local,
+                            err.declared_wait,
                         );
                         tracing::warn!(
                             provider = %cand.provider, model = %cand.model, status = err.status,
@@ -3162,8 +3170,10 @@ async fn try_candidate(
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        // The free lane's quota 429 advertises its reset in `Retry-After`
-        // (about the next 00:00 UTC). Read it before the body is consumed.
+        // A 429 may name its own reset in `Retry-After` (the free lane's quota
+        // points at the next 00:00 UTC; other providers send their own wait).
+        // Read it before the body is consumed, and carry it on the error so the
+        // cooldown can honour it instead of a fixed default.
         let retry_after_ms = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -3277,11 +3287,16 @@ async fn try_candidate(
                 ));
             }
         }
-        return TryResult::Next(crate::upstream::executor::upstream_error_with_text(
+        let mut err = crate::upstream::executor::upstream_error_with_text(
             status,
             body_json,
             Some(&text),
-        ));
+        );
+        // Carry the upstream's own reset so the cooldown can honour it.
+        err.declared_wait = retry_after_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| std::time::Duration::from_millis(ms.min(u64::MAX as u128) as u64));
+        return TryResult::Next(err);
     }
     crate::opencode_free::record_verdict(&cand.model, &cand.provider, status, "", ctx.account.as_ref().map(|a| a.label()).as_deref());
     if let Some(session) = &lane_session {

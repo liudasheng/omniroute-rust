@@ -312,6 +312,51 @@ async fn empty_stream() -> axum::response::Response {
         .unwrap()
 }
 
+/// Authorization tokens the rotation mock saw, in arrival order.
+fn rotate_tokens() -> &'static std::sync::Mutex<Vec<String>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// The first account is rate limited with a `Retry-After`; every other one
+/// answers normally.
+async fn rotate_chat(
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let first = {
+        let mut seen = rotate_tokens().lock().unwrap();
+        let first = seen.is_empty();
+        seen.push(token.clone());
+        first
+    };
+    if first {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, "1")],
+            axum::Json(json!({"error": {"message": "rate limited", "type": "rate_limit_error"}})),
+        )
+            .into_response();
+    }
+    let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("mock-model");
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        axum::Json(json!({
+            "id": "chatcmpl-rotate", "object": "chat.completion", "created": 1, "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ROTATED"},
+                        "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })),
+    )
+        .into_response()
+}
+
 fn mock_router(seen: Seen) -> Router {
     Router::new()
         .route("/alpha/v1/chat/completions", post(alpha_chat))
@@ -327,6 +372,9 @@ fn mock_router(seen: Seen) -> Router {
         .route("/zen-accounts/v1/chat/completions", post(zen_accounts_chat))
         .route("/zen/v1/models", get(zen_models_list))
         .route("/subquota/v1/chat/completions", post(subquota_chat))
+        // The first account is rate limited, the second answers: proves a 429
+        // rotates to a sibling account instead of ending the candidate.
+        .route("/rotate/v1/chat/completions", post(rotate_chat))
         .route("/beta/v1/images/generations", post(images_generations))
         .route("/beta/v1/audio/transcriptions", post(audio_transcribe))
         .route("/beta/v1/batches", post(batches_create))
@@ -992,6 +1040,48 @@ async fn an_empty_stream_falls_back_instead_of_reaching_the_client() {
     assert!(
         !text.contains("empty-combo"),
         "the empty candidate must not be the one that answered: {text}"
+    );
+}
+
+/// A 429 from one account must rotate to a sibling account of the same
+/// provider, not end the candidate: the provider is not a subscription tier,
+/// so only the account count can justify the retry.
+#[tokio::test]
+async fn a_429_rotates_to_a_sibling_account() {
+    rotate_tokens().lock().unwrap().clear();
+    let (mock_base, _seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("provider-connections.json"),
+        json!([
+            {"id": "conn-1", "provider": "openai-compatible-rotate", "name": "one",
+             "api_key": "key-one", "base_url": format!("{mock_base}/rotate/v1"), "enabled": true},
+            {"id": "conn-2", "provider": "openai-compatible-rotate", "name": "two",
+             "api_key": "key-two", "base_url": format!("{mock_base}/rotate/v1"), "enabled": true}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    let gw = spawn_gateway(Arc::new(state)).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        None,
+        json!({"model": "openai-compatible-rotate/mock-model",
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let tokens = rotate_tokens().lock().unwrap().clone();
+    assert_eq!(status, 200, "the sibling account must answer: {text}");
+    assert!(
+        text.contains("ROTATED"),
+        "the client must get the second account's answer: {text}"
+    );
+    assert_eq!(
+        tokens.len(), 2,
+        "the upstream must be asked twice (one 429, one success), saw {tokens:?}"
     );
 }
 

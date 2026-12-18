@@ -47,6 +47,12 @@ pub fn calculate_backoff(level: i64) -> Duration {
 /// BACKOFF_STEPS_MS parity — per-model ban escalation.
 pub const BACKOFF_STEPS_MS: [u64; 5] = [60_000, 120_000, 300_000, 600_000, 1_200_000];
 
+/// Ceiling for a cooldown taken from an upstream `Retry-After`; matches the top
+/// of the backoff ladder so a declared wait can never outlast it.
+/// This is the bound that finally applies: a parsed `Retry-After` is already
+/// clamped to a day, and this brings it down to the top of the backoff ladder.
+pub const RATE_LIMIT_DECLARED_WAIT_MAX_MS: u64 = 1_200_000;
+
 pub fn model_ban_duration(step: usize) -> Duration {
     Duration::from_millis(BACKOFF_STEPS_MS[step.min(BACKOFF_STEPS_MS.len() - 1)])
 }
@@ -245,11 +251,36 @@ impl CircuitStore {
         kind: FailureKind,
         is_local: bool,
     ) {
+        self.record_account_model_failure_with_hint(provider, model, circuit_key, kind, is_local, None)
+    }
+
+    /// [`Self::record_account_model_failure`] for a rejection whose upstream
+    /// said how long to wait (`Retry-After`).
+    ///
+    /// On a rate limit the upstream knows the reset better than any default, so
+    /// its declared wait is honoured for that account's copy of the model. It is
+    /// capped: a bogus or hostile value must not park the account for hours.
+    ///
+    /// Unlike the model-level key, this one is overwritten rather than minimized:
+    /// it carries the account's own state, so a fresh rejection after the limit
+    /// was lifted must be able to say "longer this time".
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_account_model_failure_with_hint(
+        &self,
+        provider: &str,
+        model: &str,
+        circuit_key: &str,
+        kind: FailureKind,
+        is_local: bool,
+        declared_wait: Option<Duration>,
+    ) {
         let key = Self::account_model_cooldown_key(provider, model, circuit_key);
         let mut h = self.entry(&key);
         let now = Instant::now();
         let cooldown = match kind {
-            FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
+            FailureKind::RateLimit => declared_wait
+                .map(|d| d.min(Duration::from_millis(RATE_LIMIT_DECLARED_WAIT_MAX_MS)))
+                .unwrap_or_else(|| cooldown_for(FailureKind::RateLimit, is_local)),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
             _ => Duration::from_secs(30),
         };
@@ -300,6 +331,23 @@ impl CircuitStore {
     /// and never turns into a ban: after the cooldown the id is eligible
     /// again.
     pub fn record_model_failure(&self, provider: &str, model: &str, kind: FailureKind, is_local: bool) {
+        self.record_model_failure_with_hint(provider, model, kind, is_local, None)
+    }
+
+    /// [`Self::record_model_failure`] for a rejection whose upstream said how
+    /// long to wait.
+    ///
+    /// The model-level key gates the whole id, so a fixed default here would
+    /// outlive a shorter declared reset and keep every account out of the model
+    /// for longer than the upstream asked. Capped like the account-level hint.
+    pub fn record_model_failure_with_hint(
+        &self,
+        provider: &str,
+        model: &str,
+        kind: FailureKind,
+        is_local: bool,
+        declared_wait: Option<Duration>,
+    ) {
         let key = Self::model_cooldown_key(provider, model);
         let mut h = self.entry(&key);
         let now = Instant::now();
@@ -307,11 +355,23 @@ impl CircuitStore {
         // a short cooldown is enough to stop the retry storm, and the id
         // stays eligible afterwards.
         let cooldown = match kind {
-            FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
+            FailureKind::RateLimit => declared_wait
+                .map(|d| d.min(Duration::from_millis(RATE_LIMIT_DECLARED_WAIT_MAX_MS)))
+                .unwrap_or_else(|| cooldown_for(FailureKind::RateLimit, is_local)),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
             _ => Duration::from_secs(30),
         };
-        h.cooldown_until = Some(now + cooldown);
+        // Keep the earliest expiry: this key only says "the id is not worth
+        // retrying yet", and every account's own state is recorded separately.
+        // Overwriting would let a later, longer declared wait re-lock a model
+        // whose first account is already eligible again.
+        let until = now + cooldown;
+        // Only a still-future expiry may win: the entry is never pruned, so an
+        // already-expired one would otherwise swallow every later wait.
+        h.cooldown_until = Some(match h.cooldown_until {
+            Some(existing) if existing > now && existing < until => existing,
+            _ => until,
+        });
         h.failures.push_back(now);
         while let Some(front) = h.failures.front() {
             if now.duration_since(*front).as_millis() as u64 > 5 * 60_000 {
@@ -644,6 +704,78 @@ mod model_cooldown_tests {
         assert!(c.is_model_cooling("p", "m"));
         // the provider itself is never cooled by a model-level verdict
         assert!(c.is_available("p"));
+    }
+
+    /// A later, longer declared wait must not re-lock a model whose earlier
+    /// account is already eligible again: the model-level key keeps the
+    /// earliest expiry, and each account keeps its own.
+    #[test]
+    fn the_model_level_cooldown_keeps_the_earliest_declared_wait() {
+        use std::time::Duration;
+
+        let c = CircuitStore::new();
+        c.record_model_failure_with_hint(
+            "p", "m", FailureKind::RateLimit, false, Some(Duration::from_secs(30)),
+        );
+        c.record_model_failure_with_hint(
+            "p", "m", FailureKind::RateLimit, false, Some(Duration::from_secs(300)),
+        );
+        let remaining = c.model_cooldown_remaining_ms("p", "m");
+        assert!(
+            remaining <= 30_000,
+            "the earliest expiry should win, got {remaining}ms"
+        );
+    }
+
+    /// The entry is never pruned, so an expired cooldown must not swallow a
+    /// later (longer) declared wait.
+    #[test]
+    fn an_expired_model_cooldown_does_not_swallow_a_new_wait() {
+        use std::time::Duration;
+
+        let c = CircuitStore::new();
+        c.record_model_failure_with_hint(
+            "p", "m", FailureKind::RateLimit, false, Some(Duration::from_millis(1)),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        c.record_model_failure_with_hint(
+            "p", "m", FailureKind::RateLimit, false, Some(Duration::from_secs(300)),
+        );
+        let remaining = c.model_cooldown_remaining_ms("p", "m");
+        assert!(
+            remaining > 200_000,
+            "the new wait should apply, got {remaining}ms"
+        );
+    }
+
+    /// A rate limit that names its own reset must be honoured for that
+    /// account's copy of the model, and capped so a bogus value cannot park it.
+    #[test]
+    fn a_declared_wait_sets_the_account_model_cooldown_within_the_cap() {
+        use std::time::Duration;
+
+        let c = CircuitStore::new();
+        c.record_account_model_failure_with_hint(
+            "p", "m", "p#acct", FailureKind::RateLimit, false,
+            Some(Duration::from_secs(7)),
+        );
+        let remaining = c.account_model_cooldown_remaining_ms("p", "m", "p#acct");
+        assert!(
+            (5_000..=7_000).contains(&remaining),
+            "the declared wait should be used, got {remaining}ms"
+        );
+
+        // A hostile value is clamped to the ceiling.
+        let c = CircuitStore::new();
+        c.record_account_model_failure_with_hint(
+            "p", "m", "p#acct", FailureKind::RateLimit, false,
+            Some(Duration::from_secs(86_400)),
+        );
+        let remaining = c.account_model_cooldown_remaining_ms("p", "m", "p#acct");
+        assert!(
+            remaining <= RATE_LIMIT_DECLARED_WAIT_MAX_MS as i64,
+            "a declared wait must be capped, got {remaining}ms"
+        );
     }
 }
 

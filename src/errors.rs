@@ -50,6 +50,10 @@ pub struct ApiError {
     pub message: String,
     pub etype: String,
     pub code: String,
+    /// How long the upstream said to wait (`Retry-After`), when it said
+    /// anything. Carried on the error so the cooldown that follows a failure
+    /// can honour the upstream's own reset instead of a fixed default.
+    pub declared_wait: Option<std::time::Duration>,
 }
 
 impl ApiError {
@@ -60,6 +64,7 @@ impl ApiError {
             message: message.into(),
             etype: etype.to_string(),
             code: code.to_string(),
+            declared_wait: None,
         }
     }
 
@@ -77,6 +82,7 @@ impl ApiError {
             ),
             etype: "permission_error".into(),
             code: "model_not_allowed".into(),
+            declared_wait: None,
         }
     }
 
@@ -99,6 +105,7 @@ impl ApiError {
             ),
             etype: "invalid_request_error".into(),
             code: "context_length_exceeded".into(),
+            declared_wait: None,
         }
     }
 
@@ -117,6 +124,7 @@ impl ApiError {
             ),
             etype: "invalid_request_error".into(),
             code: "context_length_exceeded".into(),
+            declared_wait: None,
         }
     }
 
@@ -148,6 +156,7 @@ impl ApiError {
             ),
             etype: "service_unavailable".into(),
             code: "free_lane_unavailable".into(),
+            declared_wait: None,
         }
     }
 
@@ -157,6 +166,7 @@ impl ApiError {
             message: format!("Unknown route: {path}"),
             etype: "not_found".into(),
             code: "unknown_route".into(),
+            declared_wait: None,
         }
     }
 

@@ -417,6 +417,7 @@ fn base_config(dir: &std::path::Path, upstream: &Upstream) -> Config {
         heartbeat_ms: 15_000,
         readiness_timeout_ms: 5_000,
         readiness_max_timeout_ms: 10_000,
+        preread_timeout_ms: omniroute_rust::config::STREAM_PREREAD_TIMEOUT_MS,
         disconnect_grace_ms: 5_000,
         rate_rpm: 1_000_000,
         rate_min_interval_ms: 0,
