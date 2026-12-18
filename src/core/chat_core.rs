@@ -3091,6 +3091,20 @@ async fn try_candidate(
         crate::opencode_free::apply_lane_headers(&mut headers, &session);
         lane_session = Some(session);
     }
+    if cand.provider == "command-code" {
+        // The Provider API starts refusing session-less requests on 2026-12-23
+        // with 400 `session_id_required`. One id names one conversation and the
+        // caller is part of the hash, so two tenants with the same opening
+        // message do not share an upstream session. The caller rather than the
+        // account: account rotation between turns must not change the id.
+        let salt = req
+            .requester
+            .clone()
+            .filter(|name| !name.is_empty())
+            .or_else(|| account.as_ref().map(|a| a.connection_id.clone()).filter(|id| !id.is_empty()))
+            .unwrap_or_default();
+        crate::command_code::apply_session_header(&mut headers, &salt, &req.body);
+    }
 
     // The free lane goes through the Bun-shaped BoringSSL transport: the
     // upstream fingerprints reqwest/rustls as not-the-official-client and

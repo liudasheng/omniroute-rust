@@ -263,15 +263,40 @@ async fn batches_get(
 /// test can assert which endpoint the gateway chose (not merely that it got a
 /// 200 from one of them).
 ///
-/// Process-global, so command-code tests must not run concurrently with each
-/// other; there is one today and it is meant to stay that way.
+/// Process-global, so the command-code tests serialize on `COMMAND_CODE_LOCK`.
 fn cc_last_path() -> &'static std::sync::Mutex<String> {
     static LAST: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
     LAST.get_or_init(|| std::sync::Mutex::new(String::new()))
 }
 
-async fn cc_record_path(uri: axum::http::Uri, axum::Json(body): axum::Json<Value>) -> axum::Json<Value> {
+/// The mock's recorded paths and session ids are process-wide, so the tests
+/// that read them must not overlap: without this they see each other's
+/// requests and fail under the default parallel runner.
+static COMMAND_CODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn command_code_guard() -> std::sync::MutexGuard<'static, ()> {
+    COMMAND_CODE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Every `CommandCode-Session-Id` the mock saw, in arrival order.
+fn cc_session_ids() -> &'static std::sync::Mutex<Vec<String>> {
+    static IDS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+async fn cc_record_path(
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
     *cc_last_path().lock().unwrap() = uri.path().to_string();
+    cc_session_ids().lock().unwrap().push(
+        headers
+            .get("CommandCode-Session-Id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string(),
+    );
     axum::Json(json!({
         "id": "cc-1",
         "object": if uri.path().ends_with("/responses") { "response" } else { "chat.completion" },
@@ -2637,6 +2662,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
 /// mock records the path it was called on.
 #[tokio::test]
 async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
+    let _serial = command_code_guard();
     let _dir = tempfile::tempdir().unwrap();
     let (mock_base, _seen) = spawn_mock().await;
     let mut cfg = test_config(&mock_base, vec![]);
@@ -2671,6 +2697,10 @@ async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
         "a Responses caller must reach the Responses endpoint, got {}",
         cc_last_path().lock().unwrap()
     );
+    assert!(
+        !cc_session_ids().lock().unwrap().last().unwrap().is_empty(),
+        "a Responses caller also needs a session id"
+    );
 
     // A chat-shaped caller keeps the chat endpoint.
     let resp = client
@@ -2689,6 +2719,60 @@ async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
         "a chat caller must keep the chat endpoint, got {}",
         cc_last_path().lock().unwrap()
     );
+}
+
+/// The Provider API refuses a request without a session id from 2026-12-23, so
+/// every Command Code request must carry one, and one conversation must keep
+/// sending the same one: the upstream caches its prompt prefix by that value.
+#[tokio::test]
+async fn command_code_sends_one_stable_session_id_per_conversation() {
+    let _serial = command_code_guard();
+    let _dir = tempfile::tempdir().unwrap();
+    let (mock_base, _seen) = spawn_mock().await;
+    let mut cfg = test_config(&mock_base, vec![]);
+    cfg.credentials.insert(
+        "command-code".into(),
+        ProviderCredentials {
+            api_key: Some("k-cc".into()),
+            base_url: Some(format!("{mock_base}/cc/v1")),
+            model_list: vec!["mock-model".into()],
+            ..Default::default()
+        },
+    );
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let client = reqwest::Client::new();
+    cc_session_ids().lock().unwrap().clear();
+
+    // Two turns of the same conversation, then one turn of another.
+    let turn = |text: &str| {
+        json!({
+            "model": "command-code/mock-model",
+            "messages": [
+                {"role": "user", "content": "opening"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": text}
+            ]
+        })
+    };
+    for body in [turn("first"), turn("second"), json!({
+        "model": "command-code/mock-model",
+        "messages": [{"role": "user", "content": "another question"}]
+    })] {
+        let resp = client
+            .post(format!("{gw}/v1/chat/completions"))
+            .bearer_auth("test-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "every turn must be served");
+    }
+
+    let ids = cc_session_ids().lock().unwrap().clone();
+    assert_eq!(ids.len(), 3, "the mock must have seen three requests");
+    assert!(ids.iter().all(|id| !id.is_empty()), "every request needs a session id: {ids:?}");
+    assert_eq!(ids[0], ids[1], "one conversation must reuse its id: {ids:?}");
+    assert_ne!(ids[0], ids[2], "a different conversation must get a different id: {ids:?}");
 }
 
 fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {

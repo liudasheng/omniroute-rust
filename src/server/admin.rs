@@ -1191,6 +1191,13 @@ pub async fn probe_connection_with_model(
                 crate::opencode_free::apply_lane_headers(&mut hdrs, &session);
                 session_used = Some(session);
             }
+            if conn.provider == "command-code" {
+                // The Provider API refuses a session-less request outright, and
+                // a probe has no conversation of its own: derive one from the
+                // fixed probe body so repeated tests keep a stable id.
+                let salt = if conn.id.is_empty() { conn.provider.as_str() } else { conn.id.as_str() };
+                crate::command_code::apply_session_header(&mut hdrs, salt, &body);
+            }
             let payload = axum::body::Bytes::from(body.to_string());
             let r = dispatch_probe(state, &url, hdrs.clone(), payload.clone(), free_lane, &egress).await;
             let latency = started.elapsed().as_millis() as u64;
