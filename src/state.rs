@@ -32,6 +32,19 @@ pub struct AccountCredential {
     pub proxy_url: Option<String>,
 }
 
+/// Whether this account's subscription window still has room.
+///
+/// A spent window is a fact about the account, not a verdict to re-derive by
+/// asking again: skipping it until its own reset avoids a probe 429. An account
+/// with no reading (or a stale one) stays usable.
+fn account_has_quota(account: &AccountCredential) -> bool {
+    let Some(key) = account.api_key.as_deref() else {
+        return true;
+    };
+    let now = crate::server::security::now_ms();
+    crate::opencode_quota::exhausted_wait_ms(key, now).is_none()
+}
+
 impl AccountCredential {
     /// Circuit-store key for this account. `provider` alone would let one
     /// exhausted key park every sibling, which is exactly the bug this type
@@ -689,12 +702,23 @@ impl AppState {
         if accounts.len() == 1 {
             return accounts.into_iter().next();
         }
-        let key_free: Vec<AccountCredential> = accounts
+        // A spent subscription window is a fact about the account, so it is
+        // filtered before the circuit verdicts: asking again would only spend a
+        // probe 429. Unlike a cooldown there is no "try it anyway" fallback,
+        // because the window cannot reopen before its own reset.
+        let within_quota: Vec<AccountCredential> = accounts
+            .into_iter()
+            .filter(|a| account_has_quota(a))
+            .collect();
+        if within_quota.is_empty() {
+            return None;
+        }
+        let key_free: Vec<AccountCredential> = within_quota
             .iter()
             .filter(|a| self.circuits.cooldown_remaining_ms(&a.circuit_key(provider)) <= 0)
             .cloned()
             .collect();
-        let pool = if key_free.is_empty() { accounts } else { key_free };
+        let pool = if key_free.is_empty() { within_quota } else { key_free };
         // Narrow further by model verdict when one is known.
         let narrowed: Vec<AccountCredential> = match model {
             Some(m) => {
@@ -750,17 +774,18 @@ impl AppState {
                 if exclude.iter().any(|excluded| excluded == &key) {
                     return false;
                 }
-                match model {
-                    Some(m) => {
-                        self.circuits
-                            .account_model_cooldown_remaining_ms(provider, m, &key)
-                            <= 0
-                            // A provider-wide verdict answers every key, so it
-                            // must not hide a sibling that never refused.
-                            && self.circuits.cooldown_remaining_ms(&key) <= 0
+                account_has_quota(a)
+                    && match model {
+                        Some(m) => {
+                            self.circuits
+                                .account_model_cooldown_remaining_ms(provider, m, &key)
+                                <= 0
+                                // A provider-wide verdict answers every key, so it
+                                // must not hide a sibling that never refused.
+                                && self.circuits.cooldown_remaining_ms(&key) <= 0
+                        }
+                        None => self.circuits.cooldown_remaining_ms(&key) <= 0,
                     }
-                    None => self.circuits.cooldown_remaining_ms(&key) <= 0,
-                }
             })
             .collect();
         if remaining.is_empty() {
@@ -1125,6 +1150,46 @@ mod tests {
                 "the account being cooled for this model must not be picked"
             );
         }
+    }
+
+    /// An account whose subscription window is spent must not be drawn at all,
+    /// on the first pick or on a sibling retry: the window cannot reopen before
+    /// its own reset, so trying it only spends a probe 429.
+    #[test]
+    fn a_spent_window_takes_the_account_out_of_the_pool() {
+        let _serial = crate::opencode_quota::serial_test_guard();
+        // The reading table is process-wide and other tests do not take the
+        // guard, so this test must not leave a spent account behind.
+        crate::opencode_quota::clear_per_credential();
+        let (_dir, state) = two_accounts();
+        let provider = "opencode-go";
+        let accounts = state.accounts_for(provider);
+        let spent = accounts.iter().find(|a| a.label() == "primary").unwrap().clone();
+        let key = spent.api_key.clone().unwrap();
+        let now = crate::server::security::now_ms();
+        crate::opencode_quota::install_for(
+            &crate::usage_probe::credential_id(&key),
+            crate::opencode_quota::Usage {
+                provider: provider.into(),
+                fetched_at_ms: now,
+                weekly: Some(crate::opencode_quota::Window {
+                    status: "rate-limited".into(),
+                    used_percent: 100.0,
+                    resets_at_ms: Some(now + 600_000),
+                }),
+                ..Default::default()
+            },
+        );
+
+        for _ in 0..4 {
+            let picked = state.pick_account_for_model(provider, None).expect("an account");
+            assert_ne!(picked.label(), "primary", "a spent account must not be drawn");
+            let retried = state
+                .pick_account_excluding(provider, None, &[])
+                .expect("a sibling");
+            assert_ne!(retried.label(), "primary");
+        }
+        crate::opencode_quota::clear_per_credential();
     }
 
     /// A retry after a credential-scoped refusal must reach a *different* key.

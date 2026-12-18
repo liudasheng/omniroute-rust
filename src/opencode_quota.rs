@@ -33,6 +33,9 @@ pub const FRESH_MS: u128 = 900_000;
 pub const MAX_GATE_MS: u128 = 6 * 3_600_000;
 /// Default gate when a window reports exhaustion without a reset time.
 pub const DEFAULT_GATE_MS: u128 = 120_000;
+/// How far behind "now" a reset must be before it reads as a unit change
+/// rather than a deadline that just passed.
+const STALE_RESET_MS: u128 = 6 * 3_600_000;
 
 /// One rolling/weekly/monthly quota window.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
@@ -86,6 +89,46 @@ impl Usage {
             .flatten()
             .find(|window| window.exhausted())
     }
+}
+
+/// The reading for one credential, if a refresh has stored one.
+pub fn reading_for(credential: &str) -> Option<Arc<Usage>> {
+    per_credential().read().ok()?.get(credential).cloned()
+}
+
+/// The reading for an API key (hashed the same way the refresher keys it).
+pub fn reading_for_key(key: &str) -> Option<Arc<Usage>> {
+    reading_for(&crate::usage_probe::credential_id(key))
+}
+
+/// How long this key is still blocked by an exhausted window, if it is.
+///
+/// The caller uses it to leave the account out of the pool; it is not a
+/// cooldown and writes nothing. An exhausted window without a usable reset
+/// yields a short default rather than an unbounded block.
+pub fn exhausted_wait_ms(key: &str, now: u128) -> Option<u128> {
+    let reading = reading_for_key(key)?;
+    if !reading.fresh(now) {
+        return None;
+    }
+    let window = reading.exhausted_window()?;
+    Some(match window.resets_at_ms {
+        // A reset far behind "now" is not a deadline that just passed: the
+        // upstream sends milliseconds, so this means the units changed. Read as
+        // an expiry it would silently disable the check, so it is reported and
+        // handled as unknown instead.
+        Some(reset) if reset < now.saturating_sub(STALE_RESET_MS) => {
+            tracing::warn!(reset, now, "quota reset looks stale; treating it as unknown");
+            DEFAULT_GATE_MS
+        }
+        // Past its reset the window is no longer evidence: the next refresh
+        // will tell the truth, and blocking on a spent deadline would only
+        // park a healthy account.
+        Some(reset) if reset <= now => return None,
+        Some(reset) => reset - now,
+        // Exhausted with no deadline: a short block, not an unbounded one.
+        None => DEFAULT_GATE_MS,
+    })
 }
 
 fn shared() -> &'static RwLock<Option<Arc<Usage>>> {
@@ -816,6 +859,59 @@ mod tests {
         let rolling = usage.rolling.unwrap();
         assert_eq!(rolling.used_percent, 100.0);
         assert!(rolling.exhausted());
+    }
+
+    /// An exhausted window must block that key until its own reset, and only
+    /// that key: the reading is per credential.
+    #[test]
+    fn an_exhausted_window_blocks_only_its_own_key() {
+        let _serial = serial();
+        let now = super::now_ms();
+        let key = "spent-key";
+        let mut usage = Usage {
+            provider: "command-code".into(),
+            fetched_at_ms: now,
+            weekly: Some(Window {
+                status: "rate-limited".into(),
+                used_percent: 100.0,
+                resets_at_ms: Some(now + 600_000),
+            }),
+            ..Default::default()
+        };
+        super::install_for(&crate::usage_probe::credential_id(key), usage.clone());
+        let wait = super::exhausted_wait_ms(key, now).expect("blocked");
+        assert!((590_000..=600_000).contains(&wait), "{wait}");
+
+        // Another key has no reading and is not blocked.
+        assert!(super::exhausted_wait_ms("other-key", now).is_none());
+
+        // Past the reset the window no longer blocks.
+        assert!(super::exhausted_wait_ms(key, now + 600_001).is_none());
+
+        // A stale reading is ignored entirely.
+        usage.fetched_at_ms = now - super::FRESH_MS - 1;
+        super::install_for(&crate::usage_probe::credential_id(key), usage);
+        assert!(super::exhausted_wait_ms(key, now).is_none());
+
+        // A reset that is far behind "now" means the upstream switched units;
+        // it must not silently disable the check, so it falls back to a short
+        // block instead of being read as a past deadline.
+        let seconds_instead_of_ms = Usage {
+            provider: "command-code".into(),
+            fetched_at_ms: now,
+            weekly: Some(Window {
+                status: "rate-limited".into(),
+                used_percent: 100.0,
+                // Seconds where milliseconds are expected: ~1970.
+                resets_at_ms: Some(now / 1000),
+            }),
+            ..Default::default()
+        };
+        super::install_for(
+            &crate::usage_probe::credential_id(key),
+            seconds_instead_of_ms,
+        );
+        assert_eq!(super::exhausted_wait_ms(key, now), Some(super::DEFAULT_GATE_MS));
     }
 
     /// The production path is `fetch_probe`, not `fetch`: a probe registration
