@@ -74,6 +74,12 @@ fn reasoning_effort_from_body(body: &Value) -> Option<String> {
         .or_else(|| body.get("reasoning_budget").and_then(Value::as_i64).map(|v| format!("budget:{v}")))
 }
 
+/// Marks the error a pre-read produces when the upstream ended without any
+/// payload, so the candidate loop can budget how many times that is retried.
+const EMPTY_STREAM_ERROR_CODE: &str = "empty_stream";
+/// One second try, then stop: each attempt costs a full pre-read wait.
+const EMPTY_STREAM_MAX_RETRIES: usize = 1;
+
 /// Result of one candidate attempt.
 enum TryResult {
     /// fully-formed downstream reply, with the usage the upstream reported
@@ -543,6 +549,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // pass below, so a transient breaker can no longer hard-fail a combo.
     let mut soft_skipped: Vec<(String, String)> = Vec::new();
     let combo_name = candidates.first().and_then(|c| c.combo.clone()).unwrap_or_default();
+    // An upstream that answers with an empty stream is worth one second try,
+    // but not one per candidate: a provider stuck on empty replies would
+    // otherwise hold a concurrency slot on every model it serves. Mirrors the
+    // single bounded re-attempt the upstream gateway uses.
+    let mut empty_stream_retries = 0usize;
 
     // pass 0 = normal dispatch; pass 1 = half-open probe (one candidate per
     // soft-skipped provider) run after every candidate of pass 0 failed.
@@ -841,6 +852,24 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     continue;
                 }
                 TryResult::Next(err) => {
+                    // An empty stream gets one more candidate, then the error is
+                    // the answer: walking every remaining model would multiply
+                    // the pre-read wait by the length of the chain without any
+                    // reason to think the next one differs. Leaving the whole
+                    // pass search (not just this pass) is deliberate: the
+                    // half-open probe would pay the same wait again for the
+                    // same silent provider.
+                    if err.code == EMPTY_STREAM_ERROR_CODE {
+                        empty_stream_retries += 1;
+                        if empty_stream_retries > EMPTY_STREAM_MAX_RETRIES {
+                            tracing::warn!(
+                                provider = %cand.provider, model = %cand.model,
+                                "empty stream again; not trying further candidates"
+                            );
+                            last_err = Some(err);
+                            break 'passes;
+                        }
+                    }
                     // A `FreeUsageLimitError` is a budget signal, not a verdict
                     // about this model. Do not cool the id: another free model
                     // can still serve while this one is rate-limited. The same
@@ -1010,7 +1039,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         if combo_name.is_empty() { "-" } else { &combo_name }
     );
     if let Some(e) = &terminal {
-        message.push_str(&format!(" Last error: [{} {}] {}", e.etype, e.code, e.message));
+        let code = if e.code == EMPTY_STREAM_ERROR_CODE {
+            crate::errors::error_type_for(e.status).1
+        } else {
+            e.code.as_str()
+        };
+        message.push_str(&format!(" Last error: [{} {}] {}", e.etype, code, e.message));
     }
     if !skipped.is_empty() {
         message.push_str(&format!(" Skipped {} candidate(s): {}.", skipped.len(), skipped.join("; ")));
@@ -1116,7 +1150,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Keep the terminal verdict's own code: a context refusal is only
     // recoverable if the client can read `context_length_exceeded` and compact,
     // and a generic `bad_request` for the same status makes it give up.
-    let terminal_code = terminal.as_ref().map(|e| e.code.clone()).unwrap_or_default();
+    // The empty-stream marker is a routing signal, not part of the public
+    // error contract: a caller that saw `bad_gateway` before must keep seeing
+    // it. Everything else keeps its own code, so a context refusal stays
+    // recoverable.
+    let terminal_code = terminal
+        .as_ref()
+        .map(|e| e.code.clone())
+        .filter(|code| code != EMPTY_STREAM_ERROR_CODE)
+        .unwrap_or_default();
     let mut resp: axum::response::Response = ApiError {
         status,
         message,
@@ -3573,8 +3615,27 @@ fn stream_reply_is_empty(reply_text: &str, sent_tool_call: bool) -> bool {
 /// earlier already explains the end (499 for a client that left, 502 for a
 /// transport error), and blaming the upstream for a caller's disconnect would
 /// poison combo-health with a failure the provider never caused.
-fn should_mark_empty_stream_failed(status: u16, reply_text: &str, sent_tool_call: bool) -> bool {
-    status == 200 && stream_reply_is_empty(reply_text, sent_tool_call)
+fn should_mark_empty_stream_failed(
+    status: u16,
+    reply_text: &str,
+    sent_tool_call: bool,
+    finish_reason: Option<&str>,
+) -> bool {
+    if !stream_reply_is_empty(reply_text, sent_tool_call) {
+        return false;
+    }
+    // A terminal reason that means "output happened, but not as text" is a
+    // legitimate empty reply, not a hidden failure: `length` was cut by the
+    // output budget (typically spent on reasoning) and `content_filter` was
+    // stopped on purpose. `tool_calls` only counts when a call was actually
+    // seen: the reason alone would let a truly empty reply through.
+    if matches!(finish_reason, Some("length" | "content_filter")) {
+        return false;
+    }
+    if finish_reason == Some("tool_calls") && sent_tool_call {
+        return false;
+    }
+    status == 200
 }
 
 /// Does this stream chunk carry a tool call? Tool calls are output even
@@ -3898,6 +3959,7 @@ async fn stream_response_pump(
     let mut usage = crate::state::TokenUsage::default();
     let mut reply_text = String::new();
     let mut sent_tool_call = false;
+    let mut finish_reason: Option<String> = None;
     // Bytes the pre-read pulled off the upstream, and any error it hit, both
     // replayed by the loop below so nothing is decoded twice or lost.
     let mut buffered: Vec<u8> = Vec::new();
@@ -3935,10 +3997,12 @@ async fn stream_response_pump(
                     // The upstream closed. If it never said anything, the
                     // caller can still be served by another candidate.
                     if pending_error.is_none() && !sse_has_payload(&buffered) {
-                        return TryResult::Next(ApiError::new(
+                        let mut err = ApiError::new(
                             502,
                             "upstream returned empty content",
-                        ));
+                        );
+                        err.code = "empty_stream".into();
+                        return TryResult::Next(err);
                     }
                     break;
                 }
@@ -4034,6 +4098,12 @@ async fn stream_response_pump(
                                 usage = u;
                             }
                             reply_text.push_str(&reply_text_of(&chunk));
+                            if let Some(reason) = chunk
+                                .pointer("/choices/0/finish_reason")
+                                .and_then(Value::as_str)
+                            {
+                                finish_reason = Some(reason.to_string());
+                            }
                             if !sent_tool_call && chunk_has_tool_call(&chunk) {
                                 sent_tool_call = true;
                             }
@@ -4065,7 +4135,12 @@ async fn stream_response_pump(
         // upstream answered 200: the client would get a finished turn with
         // nothing in it. A status set earlier still wins (499 client gone, 502
         // transport error), so this never re-labels a caller-caused end.
-        if should_mark_empty_stream_failed(upstream_status, &reply_text, sent_tool_call) {
+        if should_mark_empty_stream_failed(
+            upstream_status,
+            &reply_text,
+            sent_tool_call,
+            finish_reason.as_deref(),
+        ) {
             upstream_status = 502;
             tracing::warn!(
                 model = %request_model, provider = %provider,
@@ -5028,11 +5103,22 @@ mod tests {
     /// being re-labelled as an upstream failure.
     #[test]
     fn an_empty_stream_only_fails_when_nothing_else_explains_the_end() {
-        assert!(should_mark_empty_stream_failed(200, "", false));
-        assert!(!should_mark_empty_stream_failed(499, "", false), "client left");
-        assert!(!should_mark_empty_stream_failed(502, "", false), "transport error");
-        assert!(!should_mark_empty_stream_failed(200, "hi", false));
-        assert!(!should_mark_empty_stream_failed(200, "", true));
+        assert!(should_mark_empty_stream_failed(200, "", false, None));
+        assert!(!should_mark_empty_stream_failed(499, "", false, None), "client left");
+        assert!(!should_mark_empty_stream_failed(502, "", false, None), "transport error");
+        assert!(!should_mark_empty_stream_failed(200, "hi", false, None));
+        assert!(!should_mark_empty_stream_failed(200, "", true, None));
+        // A terminal reason that explains the silence is not a failure.
+        for reason in ["length", "content_filter"] {
+            assert!(
+                !should_mark_empty_stream_failed(200, "", false, Some(reason)),
+                "{reason} is a legitimate empty reply"
+            );
+        }
+        // `tool_calls` only excuses the reply when a call was actually seen.
+        assert!(!should_mark_empty_stream_failed(200, "", true, Some("tool_calls")));
+        assert!(should_mark_empty_stream_failed(200, "", false, Some("tool_calls")));
+        assert!(should_mark_empty_stream_failed(200, "", false, Some("stop")));
     }
 
     /// A reasoning-only chunk is output: `reply_text_of` must see it, or the

@@ -283,8 +283,25 @@ async fn cc_record_path(uri: axum::http::Uri, axum::Json(body): axum::Json<Value
     }))
 }
 
+/// The empty-stream counter is process-wide, so the tests that read it must not
+/// overlap: without this they see each other's calls and fail under the default
+/// parallel runner (`QUOTA_LOCK` is the same pattern).
+static EMPTY_STREAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn empty_stream_guard() -> std::sync::MutexGuard<'static, ()> {
+    EMPTY_STREAM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many times the empty-stream route was called, so a test can assert the
+/// retry budget rather than just the final error.
+fn empty_stream_calls() -> &'static std::sync::atomic::AtomicUsize {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    &CALLS
+}
+
 /// An upstream that accepts the request and then says nothing at all.
 async fn empty_stream() -> axum::response::Response {
+    empty_stream_calls().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let stream = tokio_stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(
         "data: [DONE]\n\n",
     ))]);
@@ -870,10 +887,69 @@ async fn exhausted_subscription_quota_is_skipped_with_a_diagnostic() {
     );
 }
 
+/// A chain of silent upstreams must stop after the bounded retry instead of
+/// walking every candidate: each attempt costs a full pre-read wait.
+///
+/// Distinct providers are used on purpose. With one provider the later
+/// candidates are skipped by the provider-level cooldown, so the call count
+/// says nothing about the budget; with several, only the budget can stop the
+/// chain after the first retry.
+#[tokio::test]
+async fn repeated_empty_streams_stop_after_one_retry() {
+    let _serial = empty_stream_guard();
+    let (mock_base, _seen) = spawn_mock().await;
+    empty_stream_calls().store(0, std::sync::atomic::Ordering::SeqCst);
+    let combo = ComboConfig {
+        name: "all-empty-combo".into(),
+        strategy: Some("priority".into()),
+        providers: vec![
+            "openai-compatible-empty/mock-model".into(),
+            "openai-compatible-empty2/mock-model".into(),
+            "openai-compatible-empty3/mock-model".into(),
+        ],
+        models: vec![],
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    for id in ["empty", "empty2", "empty3"] {
+        cfg.credentials.insert(
+            format!("openai-compatible-{id}"),
+            ProviderCredentials {
+                api_key: Some(format!("k-{id}")),
+                base_url: Some(format!("{mock_base}/empty/v1")),
+                ..Default::default()
+            },
+        );
+    }
+    let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "all-empty-combo", "stream": true,
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert!(
+        resp.status().is_server_error(),
+        "an all-empty chain must end in an error, got {}",
+        resp.status()
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("empty_stream"),
+        "the internal empty-stream marker must not leak: {body}"
+    );
+    let calls = empty_stream_calls().load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        calls, 2,
+        "one retry is allowed, not one per candidate: the upstream was called {calls} times"
+    );
+}
+
 /// A stream that answers but produces nothing must be retried on the next
 /// candidate, not handed to the client as a finished empty turn.
 #[tokio::test]
 async fn an_empty_stream_falls_back_instead_of_reaching_the_client() {
+    let _serial = empty_stream_guard();
     let (mock_base, _seen) = spawn_mock().await;
     let combo = ComboConfig {
         name: "empty-combo".into(),
