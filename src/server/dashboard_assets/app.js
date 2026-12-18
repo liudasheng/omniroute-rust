@@ -3015,8 +3015,10 @@ PAGES.quota = {
     const bar = (used) => {
       const u = Math.max(0, Math.min(100, Number(used) || 0));
       // Fill grows with usage: a longer bar means closer to the ceiling.
-      const cls = u >= 90 ? 'is-crit' : u >= 70 ? 'is-warn' : '';
-      return `<span class="usage-bar ${cls}" title="${pct(u)}%"><i style="width:${u}%"></i></span>`;
+      // Classify on the rounded value so the colour agrees with the shown percentage.
+      const shown = Math.round(u);
+      const cls = shown >= 100 ? 'is-crit' : shown >= 70 ? 'is-warn' : '';
+      return `<span class="usage-bar ${cls}" title="${shown}%"><i style="width:${u}%"></i></span>`;
     };
     const when = (ms) => {
       const n = Number(ms);

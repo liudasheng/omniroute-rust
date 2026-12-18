@@ -337,7 +337,12 @@ pub async fn fetch_probe(
     let body: Value = serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))?;
     match probe.shape() {
         crate::usage_probe::UsageShape::Windowed => {
-            parse_usage(provider, &url, &body).ok_or_else(|| "usage payload carried no window".to_string())
+            let parsed = if provider == "command-code" {
+                parse_command_code_credits(&url, &body)
+            } else {
+                parse_usage(provider, &url, &body)
+            };
+            parsed.ok_or_else(|| "usage payload carried no window".to_string())
         }
         crate::usage_probe::UsageShape::Balance => {
             parse_balance(provider, &url, &body).ok_or_else(|| "payload carried no balance".to_string())
@@ -394,6 +399,70 @@ pub async fn fetch(client: &reqwest::Client, provider: &str, base: &str, key: &s
     }
     let body: Value = serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))?;
     parse_usage(provider, &url, &body).ok_or_else(|| "usage payload carried no window".to_string())
+}
+
+/// The host root of a Command Code base URL (`.../provider/v1` → `...`).
+pub fn command_code_origin(base: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    let without_scheme = trimmed.split_once("://");
+    match without_scheme {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}://{host}")
+        }
+        None => trimmed.split('/').next().unwrap_or(trimmed).to_string(),
+    }
+}
+
+/// Map `/alpha/billing/credits` onto the shared shape.
+fn parse_command_code_credits(url: &str, body: &Value) -> Option<Usage> {
+    let limits = body.get("windowLimits");
+    let window = |name: &str| -> Option<Window> {
+        let w = limits?.get(name)?;
+        let used = w.get("used").and_then(Value::as_f64)?;
+        let declared_exceeded = w.get("exceeded").and_then(Value::as_bool).unwrap_or(false);
+        // An unknown cap is not a known-empty window: reporting 0% would make an
+        // exhausted window look idle and could let it win as the widest reading.
+        // Full is the safe reading when the upstream already says exceeded.
+        let used_percent = match w.get("cap").and_then(Value::as_f64).filter(|c| *c > 0.0) {
+            Some(cap) => ((used / cap) * 100.0).clamp(0.0, 100.0),
+            None if declared_exceeded => 100.0,
+            None => return None,
+        };
+        let exceeded = declared_exceeded || used_percent >= 100.0;
+        Some(Window {
+            status: if exceeded { "rate-limited".into() } else { "ok".into() },
+            used_percent,
+            // Milliseconds, as the upstream sends it.
+            resets_at_ms: w.get("resetAt").and_then(Value::as_u64).map(u128::from),
+        })
+    };
+    let rolling = window("fiveHour");
+    let weekly = window("weekly");
+    if rolling.is_none() && weekly.is_none() {
+        return None;
+    }
+    // The live payload splits the pool into these three (verified against the
+    // endpoint); anything else is a shape change, so it simply yields no balance.
+    let credits = body.get("credits");
+    let balance = credits.and_then(|c| {
+        let parts = ["monthlyCredits", "purchasedCredits", "freeCredits"]
+            .iter()
+            .filter_map(|k| c.get(*k).and_then(Value::as_f64))
+            .collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| parts.iter().sum())
+    });
+    Some(Usage {
+        provider: "command-code".into(),
+        url: url.to_string(),
+        fetched_at_ms: now_ms(),
+        error: String::new(),
+        balance,
+        currency: balance.map(|_| "USD".to_string()),
+        rolling,
+        weekly,
+        monthly: None,
+    })
 }
 
 /// One refresh round for `opencode-go`; records the reading or the error.
@@ -708,6 +777,95 @@ fn headroom(usage: &Usage) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// Command Code's credits payload maps onto the shared window shape, and a
+    /// missing field degrades instead of failing.
+    #[test]
+    fn command_code_credits_map_onto_the_window_shape() {
+        let body: Value = serde_json::from_str(
+            r#"{"credits":{"monthlyCredits":10,"purchasedCredits":2.5},
+                "windowLimits":{"limited":true,
+                  "fiveHour":{"used":0.5,"cap":14,"exceeded":false,"resetAt":1797561747516},
+                  "weekly":{"used":35,"cap":35,"exceeded":true,"resetAt":1797600000000}}}"#,
+        )
+        .unwrap();
+        let usage = super::parse_command_code_credits("u", &body).expect("windows present");
+        assert_eq!(usage.provider, "command-code");
+        assert_eq!(usage.balance, Some(12.5));
+        let rolling = usage.rolling.clone().unwrap();
+        assert!((rolling.used_percent - 3.571).abs() < 0.01, "{rolling:?}");
+        assert_eq!(rolling.resets_at_ms, Some(1797561747516));
+        assert!(!rolling.exhausted());
+        let weekly = usage.weekly.clone().unwrap();
+        assert!(weekly.exhausted(), "a full window is exhausted");
+        assert_eq!(weekly.used_percent, 100.0, "over-cap usage is clamped");
+
+        // No windows at all: nothing to report.
+        let empty: Value = serde_json::from_str(r#"{"credits":{"monthlyCredits":1}}"#).unwrap();
+        assert!(super::parse_command_code_credits("u", &empty).is_none());
+
+        // A window without a cap is not reported as empty: the percentage would
+        // be invented. Only a declared `exceeded` still yields a reading.
+        let no_cap: Value =
+            serde_json::from_str(r#"{"windowLimits":{"fiveHour":{"used":2}}}"#).unwrap();
+        assert!(super::parse_command_code_credits("u", &no_cap).is_none());
+        let no_cap_exceeded: Value = serde_json::from_str(
+            r#"{"windowLimits":{"fiveHour":{"used":2,"exceeded":true}}}"#,
+        )
+        .unwrap();
+        let usage = super::parse_command_code_credits("u", &no_cap_exceeded).unwrap();
+        let rolling = usage.rolling.unwrap();
+        assert_eq!(rolling.used_percent, 100.0);
+        assert!(rolling.exhausted());
+    }
+
+    /// The production path is `fetch_probe`, not `fetch`: a probe registration
+    /// alone is not enough, the payload must be parsed there too.
+    #[tokio::test]
+    async fn fetch_probe_parses_command_code_credits() {
+        use axum::{routing::get, Router};
+
+        let app = Router::new().route(
+            "/alpha/billing/credits",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "credits": {"monthlyCredits": 5},
+                    "windowLimits": {"fiveHour": {"used": 7, "cap": 14, "exceeded": false}}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/provider/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let probe = crate::usage_probe::probe_for("command-code").expect("probe registered");
+        let usage = super::fetch_probe(&client, probe, "command-code", &base, "k")
+            .await
+            .expect("credits payload parses");
+        assert_eq!(usage.provider, "command-code");
+        assert_eq!(usage.balance, Some(5.0));
+        assert!((usage.rolling.unwrap().used_percent - 50.0).abs() < 0.01);
+    }
+
+    /// The `/alpha` surface hangs off the host root, not the provider path.
+    #[test]
+    fn command_code_origin_drops_the_provider_path() {
+        assert_eq!(
+            super::command_code_origin("https://api.commandcode.ai/provider/v1"),
+            "https://api.commandcode.ai"
+        );
+        assert_eq!(
+            super::command_code_origin("https://api.commandcode.ai/provider/v1/"),
+            "https://api.commandcode.ai"
+        );
+        assert_eq!(
+            super::command_code_origin("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
+        );
+    }
+
     /// Serializes the tests that touch the process-wide quota reading: the
     /// module keeps one global snapshot and the suite runs in parallel, so two
     /// tests installing different readings used to make `gate_until_ms`

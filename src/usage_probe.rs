@@ -75,6 +75,34 @@ impl UsageProbe for OpencodeProbe {
     }
 }
 
+/// Command Code: credit balance plus rolling 5-hour and weekly windows.
+///
+/// Live-checked against `GET {origin}/alpha/billing/credits`. The path sits on
+/// the host root, not under the inference base (`/provider/v1`), which is why
+/// the probe derives the origin rather than appending to the base.
+pub struct CommandCodeProbe;
+
+impl UsageProbe for CommandCodeProbe {
+    fn id(&self) -> &'static str {
+        "command-code"
+    }
+
+    fn supports(&self, provider: &str) -> bool {
+        provider == "command-code"
+    }
+
+    fn shape(&self) -> UsageShape {
+        UsageShape::Windowed
+    }
+
+    fn usage_url(&self, base: &str) -> String {
+        format!(
+            "{}/alpha/billing/credits",
+            crate::opencode_quota::command_code_origin(base)
+        )
+    }
+}
+
 /// OpenRouter: prepaid credits.
 ///
 /// Live-checked 2026-10-27 — `{"data":{"total_credits":10,"total_usage":9.57}}`,
@@ -173,6 +201,7 @@ impl UsageProbe for SiliconFlowProbe {
 pub fn probes() -> &'static [&'static dyn UsageProbe] {
     static PROBES: &[&dyn UsageProbe] = &[
         &OpencodeProbe,
+        &CommandCodeProbe,
         &OpenRouterProbe,
         &DeepSeekProbe,
         &MoonshotProbe,
