@@ -324,6 +324,19 @@ fn empty_stream_calls() -> &'static std::sync::atomic::AtomicUsize {
     &CALLS
 }
 
+/// An upstream that streams one content delta and then closes normally
+/// without ever reporting a finish_reason.
+async fn partial_stream() -> axum::response::Response {
+    let stream = tokio_stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(
+        "data: {\"id\":\"chatcmpl-partial\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"mock-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"PARTIAL\"},\"finish_reason\":null}]}\n\n",
+    ))]);
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap()
+}
+
 /// An upstream that accepts the request and then says nothing at all.
 async fn empty_stream() -> axum::response::Response {
     empty_stream_calls().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -389,6 +402,7 @@ fn mock_router(seen: Seen) -> Router {
         // Answers 200 with an SSE stream that ends immediately and carries
         // nothing: the shape that used to reach the client as an empty turn.
         .route("/empty/v1/chat/completions", post(empty_stream))
+        .route("/partial/v1/chat/completions", post(partial_stream))
         .route("/sync/v1/models", get(sync_models_list))
         .route("/bgsync/v1/models", get(bg_sync_models_list))
         .route("/authcheck/v1/chat/completions", post(authcheck_chat))
@@ -1066,6 +1080,49 @@ async fn an_empty_stream_falls_back_instead_of_reaching_the_client() {
         !text.contains("empty-combo"),
         "the empty candidate must not be the one that answered: {text}"
     );
+}
+
+/// A stream that delivers partial output and then closes without a
+/// finish_reason must not be closed with `[DONE]`; the client gets an explicit
+/// error and the request log records a 502.
+#[tokio::test]
+async fn a_stream_without_finish_reason_reports_a_bad_gateway_to_the_client() {
+    let (mock_base, _seen) = spawn_mock().await;
+    let mut cfg = test_config(&mock_base, vec![]);
+    cfg.credentials.insert(
+        "openai-compatible-partial".into(),
+        ProviderCredentials {
+            api_key: Some("k-partial".into()),
+            base_url: Some(format!("{mock_base}/partial/v1")),
+            ..Default::default()
+        },
+    );
+    let state = Arc::new(AppState::build(cfg));
+    let gw = spawn_gateway(state.clone()).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        Some("test-key"),
+        json!({"model": "openai-compatible-partial/mock-model", "stream": true,
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200, "headers are committed once the first delta is sent");
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("PARTIAL"), "the delivered delta must be preserved: {text}");
+    assert!(
+        text.contains("\"error\"") && text.contains("finish_reason"),
+        "the client must receive an explicit error event: {text}"
+    );
+    assert!(
+        !text.contains("[DONE]"),
+        "a truncated stream must not be closed with the normal completion marker: {text}"
+    );
+    let row = state
+        .request_log_snapshot(1)
+        .into_iter()
+        .next()
+        .expect("a request log row");
+    assert_eq!(row.status, 502, "the incomplete stream must be logged as a failed reply");
 }
 
 /// A 429 from one account must rotate to a sibling account of the same

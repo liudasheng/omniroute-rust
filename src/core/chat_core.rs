@@ -3667,6 +3667,18 @@ fn should_mark_empty_stream_failed(
     status == 200
 }
 
+/// A 200 stream that reaches EOF without a terminal `finish_reason` is
+/// truncated: closing it as a normal completion leaves clients with an
+/// incomplete turn they reject as invalid output. A status set earlier (499
+/// client gone, 502 transport error) already explains the end.
+fn stream_ended_without_finish_reason(status: u16, finish_reason: Option<&str>) -> bool {
+    status == 200
+        && match finish_reason {
+            Some(reason) => reason.trim().is_empty(),
+            None => true,
+        }
+}
+
 /// Does this stream chunk carry a tool call? Tool calls are output even
 /// though they contribute no reply text, so the empty-reply check must see
 /// them.
@@ -3956,6 +3968,39 @@ impl InboundSink {
             InboundSink::Completions => vec![frame_data(DONE_MARKER)],
         }
     }
+
+    /// Emit an explicit wire-level error event without the normal completion
+    /// marker, so a committed stream that failed mid-way is visible to the
+    /// client instead of looking like a finished turn.
+    fn error(&mut self, err: &ApiError) -> Vec<Bytes> {
+        match self {
+            InboundSink::Openai | InboundSink::Completions => {
+                vec![frame_data(&err.to_json().to_string())]
+            }
+            InboundSink::Claude(_) => vec![frame_event(
+                "error",
+                &json!({
+                    "type": "error",
+                    "error": {"type": "api_error", "message": err.message.as_str()}
+                })
+                .to_string(),
+            )],
+            InboundSink::Responses(st, _) => {
+                st.seq += 1;
+                vec![frame_event(
+                    "error",
+                    &json!({
+                        "type": "error",
+                        "code": err.code.as_str(),
+                        "message": err.message.as_str(),
+                        "param": Value::Null,
+                        "sequence_number": st.seq
+                    })
+                    .to_string(),
+                )]
+            }
+        }
+    }
 }
 
 /// Pump upstream SSE → translated downstream SSE with keepalive heartbeats.
@@ -4139,6 +4184,7 @@ async fn stream_response_pump(
                             if let Some(reason) = chunk
                                 .pointer("/choices/0/finish_reason")
                                 .and_then(Value::as_str)
+                                .filter(|reason| !reason.trim().is_empty())
                             {
                                 finish_reason = Some(reason.to_string());
                             }
@@ -4169,6 +4215,19 @@ async fn stream_response_pump(
             }
         }
 
+        // A stream that reaches EOF without a finish_reason was truncated:
+        // closing it as a normal completion leaves the client with invalid
+        // output, so record a failure and tell the client explicitly.
+        let incomplete_stream =
+            stream_ended_without_finish_reason(upstream_status, finish_reason.as_deref());
+        if incomplete_stream {
+            upstream_status = 502;
+            tracing::warn!(
+                model = %request_model, provider = %provider,
+                "upstream stream ended without a finish reason; reporting a failed reply"
+            );
+        }
+
         // A stream that ends with nothing usable is not a success, even when the
         // upstream answered 200: the client would get a finished turn with
         // nothing in it. A status set earlier still wins (499 client gone, 502
@@ -4186,38 +4245,50 @@ async fn stream_response_pump(
             );
         }
 
-        // Always close the downstream stream in the inbound format:
-        // openai → `data: [DONE]`, claude → trailing message_stop,
-        // responses → response.completed.
+        // Close a normal downstream stream in the inbound format:
+        // openai → `data: [DONE]`, claude → trailing message_stop, responses →
+        // response.completed. An incomplete stream closes with an error event.
         if usage.prompt == 0 && usage.completion == 0 {
             usage = crate::state::TokenUsage {
                 prompt: prompt_estimate,
                 completion: crate::compression::estimate::estimate_tokens(&reply_text).max(0) as u64,
             };
-            tracing::warn!(
-                model = %request_model, provider = %provider, stream = true,
-                prompt = usage.prompt, completion = usage.completion,
-                "upstream reported no usage; reporting an estimate"
-            );
-            let usage_chunk = json!({
-                "id": "chatcmpl-omniroute-estimate",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": model,
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": usage.prompt,
-                    "completion_tokens": usage.completion,
-                    "total_tokens": usage.prompt + usage.completion,
-                    "omniroute_estimated": true
+            if !incomplete_stream {
+                tracing::warn!(
+                    model = %request_model, provider = %provider, stream = true,
+                    prompt = usage.prompt, completion = usage.completion,
+                    "upstream reported no usage; reporting an estimate"
+                );
+                let usage_chunk = json!({
+                    "id": "chatcmpl-omniroute-estimate",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": model,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": usage.prompt,
+                        "completion_tokens": usage.completion,
+                        "total_tokens": usage.prompt + usage.completion,
+                        "omniroute_estimated": true
+                    }
+                });
+                for frame in down.emit(&usage_chunk) {
+                    let _ = tx.send(Ok(frame)).await;
                 }
-            });
-            for frame in down.emit(&usage_chunk) {
-                let _ = tx.send(Ok(frame)).await;
             }
         }
-        for frame in down.finish() {
-            let _ = tx.send(Ok(frame)).await;
+        if incomplete_stream {
+            let err = ApiError::new(
+                502,
+                "upstream stream ended before reporting a finish_reason",
+            );
+            for frame in down.error(&err) {
+                let _ = tx.send(Ok(frame)).await;
+            }
+        } else {
+            for frame in down.finish() {
+                let _ = tx.send(Ok(frame)).await;
+            }
         }
 
         // Streams report usage only on their final chunk, so the entry is written
@@ -5157,6 +5228,54 @@ mod tests {
         assert!(!should_mark_empty_stream_failed(200, "", true, Some("tool_calls")));
         assert!(should_mark_empty_stream_failed(200, "", false, Some("tool_calls")));
         assert!(should_mark_empty_stream_failed(200, "", false, Some("stop")));
+    }
+
+    /// A stream that ends without a finish_reason is truncated even when it
+    /// already delivered output; only a 200 end is re-judged.
+    #[test]
+    fn a_stream_is_incomplete_when_it_ends_without_a_finish_reason() {
+        assert!(stream_ended_without_finish_reason(200, None));
+        assert!(stream_ended_without_finish_reason(200, Some("")));
+        assert!(stream_ended_without_finish_reason(200, Some("  ")));
+        assert!(!stream_ended_without_finish_reason(200, Some("stop")));
+        assert!(!stream_ended_without_finish_reason(200, Some("tool_calls")));
+        assert!(!stream_ended_without_finish_reason(502, None), "transport error");
+        assert!(!stream_ended_without_finish_reason(499, None), "client left");
+    }
+
+    /// Every inbound dialect needs a wire-level error event that replaces the
+    /// normal completion marker after a committed stream truncates.
+    #[test]
+    fn an_incomplete_stream_error_is_visible_in_every_inbound_format() {
+        let err = ApiError::new(502, "upstream stream ended before reporting a finish_reason");
+        let frame = |format: Format| {
+            let mut sink = InboundSink::new(format, "resp_1");
+            sink.error(&err)
+                .into_iter()
+                .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
+                .collect::<String>()
+        };
+
+        for format in [Format::OpenAI, Format::Completions] {
+            let text = frame(format);
+            assert!(text.contains("\"error\""), "{format:?}: {text}");
+            assert!(text.contains("\"bad_gateway\""), "{format:?}: {text}");
+            assert!(text.contains("finish_reason"), "{format:?}: {text}");
+            assert!(!text.contains("[DONE]"), "{format:?}: {text}");
+        }
+
+        let claude = frame(Format::Claude);
+        assert!(claude.starts_with("event: error\n"), "{claude}");
+        assert!(claude.contains("\"type\":\"error\""), "{claude}");
+        assert!(claude.contains("\"api_error\""), "{claude}");
+        assert!(!claude.contains("message_stop"), "{claude}");
+
+        let responses = frame(Format::OpenAIResponses);
+        assert!(responses.starts_with("event: error\n"), "{responses}");
+        assert!(responses.contains("\"type\":\"error\""), "{responses}");
+        assert!(responses.contains("\"bad_gateway\""), "{responses}");
+        assert!(responses.contains("\"sequence_number\":1"), "{responses}");
+        assert!(!responses.contains("response.completed"), "{responses}");
     }
 
     /// A reasoning-only chunk is output: `reply_text_of` must see it, or the

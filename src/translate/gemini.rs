@@ -368,41 +368,44 @@ pub fn gemini_stream_to_openai_chunks(
     state: &mut GeminiStreamState,
 ) -> Vec<Value> {
     let mut chunks = Vec::new();
-    let Some(cands) = data.get("candidates").and_then(|c| c.as_array()) else {
-        return chunks;
-    };
-    for cand in cands {
-        let Some(parts) = cand.pointer("/content/parts").and_then(|p| p.as_array()) else {
-            continue;
-        };
-        for part in parts {
-            let text = part.get("text").and_then(|t| t.as_str()).unwrap_or("");
-            if !text.is_empty() {
-                let mut delta = json!({});
-                if !state.role_sent {
-                    delta["role"] = json!("assistant");
-                    state.role_sent = true;
-                }
-                delta["content"] = json!(text);
-                chunks.push(openai_chunk(chunk_id, created, model, delta, None));
-            }
-            if let Some(fc) = part.get("functionCall") {
-                let mut delta = json!({});
-                delta["tool_calls"] = json!([{
-                    "index": state.tool_count,
-                    "id": format!("call_{}", state.tool_count + 1),
-                    "type": "function",
-                    "function": {
-                        "name": fc.get("name").cloned().unwrap_or(json!("")),
-                        "arguments": fc.get("args").cloned().unwrap_or(json!({})).to_string(),
+    let mut finish_here: Option<String> = None;
+    if let Some(cands) = data.get("candidates").and_then(|c| c.as_array()) {
+        for cand in cands {
+            if let Some(parts) = cand.pointer("/content/parts").and_then(|p| p.as_array()) {
+                for part in parts {
+                    let text = part.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                    if !text.is_empty() {
+                        let mut delta = json!({});
+                        if !state.role_sent {
+                            delta["role"] = json!("assistant");
+                            state.role_sent = true;
+                        }
+                        delta["content"] = json!(text);
+                        chunks.push(openai_chunk(chunk_id, created, model, delta, None));
                     }
-                }]);
-                state.tool_count += 1;
-                chunks.push(openai_chunk(chunk_id, created, model, delta, None));
+                    if let Some(fc) = part.get("functionCall") {
+                        let mut delta = json!({});
+                        delta["tool_calls"] = json!([{
+                            "index": state.tool_count,
+                            "id": format!("call_{}", state.tool_count + 1),
+                            "type": "function",
+                            "function": {
+                                "name": fc.get("name").cloned().unwrap_or(json!("")),
+                                "arguments": fc.get("args").cloned().unwrap_or(json!({})).to_string(),
+                            }
+                        }]);
+                        state.tool_count += 1;
+                        chunks.push(openai_chunk(chunk_id, created, model, delta, None));
+                    }
+                }
             }
-        }
-        if let Some(fr) = cand.get("finishReason").and_then(|f| f.as_str()) {
-            state.finish = Some(map_gemini_finish(fr).to_string());
+            // The terminal Gemini payload often carries `finishReason` with no
+            // content parts, so read it before deciding there is nothing to emit.
+            if let Some(fr) = cand.get("finishReason").and_then(|f| f.as_str()) {
+                let mapped = map_gemini_finish(fr).to_string();
+                state.finish = Some(mapped.clone());
+                finish_here = Some(mapped);
+            }
         }
     }
     if let Some(u) = data.get("usageMetadata") {
@@ -410,6 +413,13 @@ pub fn gemini_stream_to_openai_chunks(
             "prompt_tokens": u.get("promptTokenCount").cloned().unwrap_or(json!(0)),
             "completion_tokens": u.get("candidatesTokenCount").cloned().unwrap_or(json!(0)),
         }));
+    }
+    if let Some(finish) = finish_here {
+        let mut chunk = openai_chunk(chunk_id, created, model, json!({}), Some(finish));
+        if let Some(usage) = &state.usage {
+            chunk["usage"] = usage.clone();
+        }
+        chunks.push(chunk);
     }
     chunks
 }
@@ -606,8 +616,16 @@ mod tests {
                          "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 8}});
         let c2 = gemini_stream_to_openai_chunks(&d2, "m", "id1", 0, &mut st);
         assert_eq!(c2[0]["choices"][0]["delta"]["content"], "y");
+        let terminal = c2.last().unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "length");
+        assert_eq!(terminal["usage"]["completion_tokens"], 8);
         assert_eq!(st.finish.as_deref(), Some("length"));
         assert_eq!(st.usage.as_ref().unwrap()["prompt_tokens"], 3);
+
+        let d3 = json!({"candidates": [{"finishReason": "STOP"}]});
+        let c3 = gemini_stream_to_openai_chunks(&d3, "m", "id1", 0, &mut st);
+        assert_eq!(c3.len(), 1, "a finishReason-only payload still emits a terminal chunk");
+        assert_eq!(c3[0]["choices"][0]["finish_reason"], "stop");
     }
 
     #[test]
