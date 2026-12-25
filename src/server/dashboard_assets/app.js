@@ -3095,7 +3095,7 @@ PAGES.quota = {
               <span class="usage-win">
                 <span class="usage-win-k">${esc(qw(w.kind, w.kind))}</span>
                 ${bar(w.usedPercent)}
-                <b>${pct(w.usedPercent)}%</b>
+                <b class="usage-win-p">${pct(w.usedPercent)}%</b>
                 <span class="usage-win-r">${esc(qw('reset', 'reset'))} ${esc(when(w.resetsAtMs))}</span>
               </span>`).join('');
             return `

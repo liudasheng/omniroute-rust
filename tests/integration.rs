@@ -4193,6 +4193,44 @@ async fn dashboard_shell_served() {
         "it pins to the card's bottom edge: {foot}"
     );
 
+    // Usage windows must line up across rows: without fixed percentage and
+    // reset columns, a short `reset —` or a wider percentage shifts the
+    // windows that follow it.
+    let win_p = {
+        let start = css.find(".usage-win-p {").expect("usage-win-p rule");
+        let rest = &css[start..];
+        let end = rest.find('}').expect("usage-win-p rule ends");
+        &rest[..end]
+    };
+    assert!(
+        win_p.contains("flex: 0 0 40px") && win_p.contains("min-width: 0"),
+        "the percentage column has a fixed width that content cannot widen: {win_p}"
+    );
+    let win_r = {
+        let start = css.find(".usage-win-r {").expect("usage-win-r rule");
+        let rest = &css[start..];
+        let end = rest.find('}').expect("usage-win-r rule ends");
+        &rest[..end]
+    };
+    assert!(
+        win_r.contains("flex: 0 0 130px"),
+        "the reset column has a fixed width: {win_r}"
+    );
+    assert!(
+        win_r.contains("overflow: hidden")
+            && win_r.contains("text-overflow: ellipsis")
+            && win_r.contains("white-space: nowrap"),
+        "a reset stamp longer than its column is ellipsized, not wrapped: {win_r}"
+    );
+    assert!(
+        js.contains(r#"<b class="usage-win-p">${pct(w.usedPercent)}%</b>"#),
+        "the percentage cell opts into the fixed column"
+    );
+    assert!(
+        js.contains(r#"<b>${esc(money)}</b>"#),
+        "the prepaid balance keeps its own unstyled figure"
+    );
+
     // service actions are management-guarded (parity: sidebar restart/shutdown)
     let r = client
         .post(format!("{gw}/v1/admin/service/restart"))
