@@ -1,12 +1,28 @@
-//! Command Code's per-conversation session header.
+//! Command Code's request identity: CLI version headers and per-conversation
+//! session id.
 //!
 //! The Provider API requires `CommandCode-Session-Id` on `/chat/completions`,
 //! `/responses` and `/messages` from 2026-12-23, and answers a request without
 //! it with 400 `session_id_required`. The value names one conversation so the
 //! upstream can reuse its prompt cache; one value per conversation, reused on
 //! every turn of it.
+//!
+//! First-party endpoints also identify the official CLI by version; sharing
+//! this pair keeps inference, probes, sync and quota requests consistent.
 
 use sha2::Digest as _;
+
+/// Version of the official Command Code CLI the gateway identifies as.
+pub const CLI_VERSION: &str = "1.100.3";
+/// User-Agent the official CLI sends to first-party endpoints.
+pub const USER_AGENT: &str = "cli";
+/// Header carrying the CLI version on first-party requests.
+pub const VERSION_HEADER: &str = "x-command-code-version";
+/// The official CLI identity headers shared by every first-party request.
+pub const IDENTITY_HEADERS: [(&str, &str); 2] = [
+    ("user-agent", USER_AGENT),
+    (VERSION_HEADER, CLI_VERSION),
+];
 
 /// The header the Provider API reads. Any printable ASCII string up to 256
 /// characters works; the gateway sends 32 hex characters.
@@ -134,5 +150,16 @@ mod tests {
         let mut headers = vec![("commandcode-session-id".to_string(), "caller-value".to_string())];
         apply_session_header(&mut headers, "conn-1", &body("hello"));
         assert_eq!(headers, vec![("commandcode-session-id".to_string(), "caller-value".to_string())]);
+    }
+
+    #[test]
+    fn identity_headers_match_the_official_cli_shape() {
+        assert_eq!(
+            IDENTITY_HEADERS,
+            [
+                ("user-agent", "cli"),
+                ("x-command-code-version", "1.100.3"),
+            ]
+        );
     }
 }

@@ -284,19 +284,34 @@ fn cc_session_ids() -> &'static std::sync::Mutex<Vec<String>> {
     IDS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+/// Every `(user-agent, x-command-code-version)` pair the mock saw, in arrival order.
+fn cc_identity_headers() -> &'static std::sync::Mutex<Vec<(String, String)>> {
+    static IDENTITY: std::sync::OnceLock<std::sync::Mutex<Vec<(String, String)>>> =
+        std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 async fn cc_record_path(
     uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<Value>,
 ) -> axum::Json<Value> {
     *cc_last_path().lock().unwrap() = uri.path().to_string();
-    cc_session_ids().lock().unwrap().push(
+    let header_value = |name: &str| {
         headers
-            .get("CommandCode-Session-Id")
+            .get(name)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
-            .to_string(),
-    );
+            .to_string()
+    };
+    cc_session_ids()
+        .lock()
+        .unwrap()
+        .push(header_value("CommandCode-Session-Id"));
+    cc_identity_headers().lock().unwrap().push((
+        header_value("user-agent"),
+        header_value("x-command-code-version"),
+    ));
     axum::Json(json!({
         "id": "cc-1",
         "object": if uri.path().ends_with("/responses") { "response" } else { "chat.completion" },
@@ -911,7 +926,7 @@ async fn zen_chat(
         );
     }
     // The 2026-10-26 gate fingerprints the whole agent shape: one canonical
-    // `ses_` session under all four names, the 2.1 CLI identity, a streamed
+    // `ses_` session under all four names, the official CLI identity, a streamed
     // body, the official CLI system prompt and the official `read` tool.
     let is_canonical = |value: &str| {
         let bytes = value.as_bytes();
@@ -925,7 +940,7 @@ async fn zen_chat(
         && ["x-opencode-session-id", "x-session-affinity", "x-session-id"]
             .iter()
             .all(|name| header(name) == session);
-    let identity_ok = header("user-agent") == "opencode/latest/2.1.4/cli"
+    let identity_ok = header("user-agent") == "opencode/latest/2.6.7/cli"
         && header("x-opencode-client") == "cli"
         && header("x-opencode-request").is_empty();
     let system = body
@@ -1900,8 +1915,8 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
         recorded["_path"], "/zen/v1/chat/completions",
         "the free-lane dispatch must hit the configured base path"
     );
-    // The 2.1 client identity the gate fingerprints.
-    assert_eq!(recorded["user-agent"], "opencode/latest/2.1.4/cli");
+    // The official CLI identity the gate fingerprints.
+    assert_eq!(recorded["user-agent"], "opencode/latest/2.6.7/cli");
     assert_eq!(recorded["x-opencode-client"], "cli");
     assert_eq!(
         recorded["x-opencode-request"],
@@ -2117,7 +2132,7 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
         "the probe must obey the same credential rule as a real request"
     );
     assert_eq!(probe_seen["_body"]["stream"], true, "the probe must stream");
-    assert_eq!(probe_seen["user-agent"], "opencode/latest/2.1.4/cli");
+    assert_eq!(probe_seen["user-agent"], "opencode/latest/2.6.7/cli");
     let probe_tools: Vec<&str> = probe_seen["_body"]["tools"]
         .as_array()
         .unwrap()
@@ -2895,6 +2910,7 @@ async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
     );
     let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
     let client = reqwest::Client::new();
+    cc_identity_headers().lock().unwrap().clear();
 
     // A Responses-shaped body (`input`, no `messages`) must stay Responses.
     let resp = client
@@ -2937,6 +2953,14 @@ async fn command_code_keeps_the_responses_endpoint_for_a_responses_caller() {
         "a chat caller must keep the chat endpoint, got {}",
         cc_last_path().lock().unwrap()
     );
+    let identities = cc_identity_headers().lock().unwrap().clone();
+    assert_eq!(identities.len(), 2, "responses and chat requests: {identities:?}");
+    assert!(
+        identities
+            .iter()
+            .all(|(ua, version)| ua == "cli" && version == "1.100.3"),
+        "{identities:?}"
+    );
 }
 
 /// The Provider API refuses a request without a session id from 2026-12-23, so
@@ -2960,6 +2984,7 @@ async fn command_code_sends_one_stable_session_id_per_conversation() {
     let gw = spawn_gateway(Arc::new(AppState::build(cfg))).await;
     let client = reqwest::Client::new();
     cc_session_ids().lock().unwrap().clear();
+    cc_identity_headers().lock().unwrap().clear();
 
     // Two turns of the same conversation, then one turn of another.
     let turn = |text: &str| {
@@ -2991,6 +3016,14 @@ async fn command_code_sends_one_stable_session_id_per_conversation() {
     assert!(ids.iter().all(|id| !id.is_empty()), "every request needs a session id: {ids:?}");
     assert_eq!(ids[0], ids[1], "one conversation must reuse its id: {ids:?}");
     assert_ne!(ids[0], ids[2], "a different conversation must get a different id: {ids:?}");
+    let identities = cc_identity_headers().lock().unwrap().clone();
+    assert_eq!(identities.len(), ids.len(), "{identities:?}");
+    assert!(
+        identities
+            .iter()
+            .all(|(ua, version)| ua == "cli" && version == "1.100.3"),
+        "{identities:?}"
+    );
 }
 
 fn test_config_for(dir: &std::path::Path, mock_base: &str) -> Config {

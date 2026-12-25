@@ -348,9 +348,25 @@ pub fn parse_balance(provider: &str, url: &str, body: &Value) -> Option<Usage> {
     })
 }
 
+/// GET builder carrying the official CLI identity for Command Code routes.
+fn command_code_request(
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> reqwest::RequestBuilder {
+    let mut request = client
+        .get(url)
+        .header("authorization", format!("Bearer {key}"))
+        .header("accept", "application/json");
+    for (name, value) in crate::command_code::IDENTITY_HEADERS {
+        request = request.header(name, value);
+    }
+    request
+}
+
 /// Fetch usage for an arbitrary probe target (windowed or balance).
 ///
-/// The OpenCode path keeps its byte-identical request (the lane is
+/// The OpenCode path keeps its dedicated request (the lane is
 /// fingerprint-sensitive); everything else goes through this generic form.
 pub async fn fetch_probe(
     client: &reqwest::Client,
@@ -360,11 +376,16 @@ pub async fn fetch_probe(
     key: &str,
 ) -> Result<Usage, String> {
     let url = probe.usage_url(base);
-    let response = client
-        .get(&url)
-        .header("authorization", format!("Bearer {key}"))
-        .header("accept", "application/json")
-        .header("user-agent", "omniroute-rust")
+    let request = if provider == "command-code" {
+        command_code_request(client, &url, key)
+    } else {
+        client
+            .get(&url)
+            .header("authorization", format!("Bearer {key}"))
+            .header("accept", "application/json")
+            .header("user-agent", "omniroute-rust")
+    };
+    let response = request
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
@@ -440,7 +461,7 @@ pub async fn fetch(client: &reqwest::Client, provider: &str, base: &str, key: &s
         .get(&url)
         .header("authorization", format!("Bearer {key}"))
         .header("accept", "application/json")
-        .header("user-agent", "opencode/latest/2.0.29/cli")
+        .header("user-agent", crate::opencode_free::OFFICIAL_USER_AGENT)
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
@@ -472,10 +493,7 @@ async fn command_code_monthly(
 ) -> Option<Window> {
     let remaining = remaining?;
     let url = format!("{}/alpha/usage/summary", command_code_origin(base));
-    let response = client
-        .get(&url)
-        .header("authorization", format!("Bearer {key}"))
-        .header("accept", "application/json")
+    let response = command_code_request(client, &url, key)
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
@@ -507,10 +525,7 @@ async fn command_code_period_end(
     key: &str,
 ) -> Option<u128> {
     let url = format!("{}/alpha/billing/subscriptions", command_code_origin(base));
-    let response = client
-        .get(&url)
-        .header("authorization", format!("Bearer {key}"))
-        .header("accept", "application/json")
+    let response = command_code_request(client, &url, key)
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
@@ -780,8 +795,8 @@ pub async fn refresh_all_credentials(
 
     for target in &targets {
         let outcome = match target.probe {
-            // The OpenCode lane keeps its byte-identical request; the lane is
-            // fingerprint-sensitive and must not gain a different user-agent.
+            // The OpenCode lane keeps its dedicated request and official CLI
+            // user-agent; the lane is fingerprint-sensitive.
             None => fetch(client, &target.provider, &target.base, &target.key).await,
             Some(probe) => {
                 fetch_probe(client, probe, &target.provider, &target.base, &target.key).await
@@ -999,30 +1014,64 @@ mod tests {
     async fn fetch_probe_parses_command_code_credits() {
         use axum::{routing::get, Router};
 
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let record = {
+            let seen = seen.clone();
+            move |headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    let value = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push((value("user-agent"), value("x-command-code-version")));
+                }
+            }
+        };
+        let record_credits = record.clone();
+        let record_summary = record.clone();
+        let record_subscriptions = record;
         let app = Router::new()
             .route(
                 "/alpha/billing/credits",
-                get(|| async {
-                    axum::Json(serde_json::json!({
-                        // A purchased pool too: the monthly window must use
-                        // the monthly pool alone, not the summed balance.
-                        "credits": {"monthlyCredits": 30, "purchasedCredits": 20},
-                        "windowLimits": {"fiveHour": {"used": 7, "cap": 14, "exceeded": false}}
-                    }))
+                get(move |headers: axum::http::HeaderMap| {
+                    let record = record_credits.clone();
+                    async move {
+                        record(headers).await;
+                        axum::Json(serde_json::json!({
+                            // A purchased pool too: the monthly window must use
+                            // the monthly pool alone, not the summed balance.
+                            "credits": {"monthlyCredits": 30, "purchasedCredits": 20},
+                            "windowLimits": {"fiveHour": {"used": 7, "cap": 14, "exceeded": false}}
+                        }))
+                    }
                 }),
             )
             .route(
                 "/alpha/usage/summary",
-                get(|| async {
-                    axum::Json(serde_json::json!({"totalMonthlyCredits": 10}))
+                get(move |headers: axum::http::HeaderMap| {
+                    let record = record_summary.clone();
+                    async move {
+                        record(headers).await;
+                        axum::Json(serde_json::json!({"totalMonthlyCredits": 10}))
+                    }
                 }),
             )
             .route(
                 "/alpha/billing/subscriptions",
-                get(|| async {
-                    axum::Json(serde_json::json!({
-                        "data": {"currentPeriodEnd": "2027-01-11T12:00:00.000Z"}
-                    }))
+                get(move |headers: axum::http::HeaderMap| {
+                    let record = record_subscriptions.clone();
+                    async move {
+                        record(headers).await;
+                        axum::Json(serde_json::json!({
+                            "data": {"currentPeriodEnd": "2027-01-11T12:00:00.000Z"}
+                        }))
+                    }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1050,6 +1099,58 @@ mod tests {
             Some(1_799_668_800_000),
             "the period end is the window's reset"
         );
+        let identities = seen.lock().unwrap().clone();
+        assert_eq!(
+            identities.len(),
+            3,
+            "credits, summary and subscriptions must all carry the identity: {identities:?}"
+        );
+        assert!(
+            identities
+                .iter()
+                .all(|(ua, version)| ua == "cli" && version == "1.100.3"),
+            "{identities:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_quota_fetch_uses_the_official_cli_user_agent() {
+        use axum::{routing::get, Router};
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let app = Router::new().route(
+            "/usage",
+            get({
+                let seen = seen.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        *seen.lock().unwrap() = headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        axum::Json(serde_json::json!({"usage": {"rolling": {"percent": 5}}}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let usage = super::fetch(&client, "opencode-go", &base, "k")
+            .await
+            .expect("usage payload parses");
+        assert_eq!(usage.rolling.unwrap().used_percent, 5.0);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            crate::opencode_free::OFFICIAL_USER_AGENT
+        );
+        assert_eq!(crate::opencode_free::OFFICIAL_USER_AGENT, "opencode/latest/2.6.7/cli");
     }
 
     /// A failing summary endpoint must cost only the monthly window: the rest

@@ -13,9 +13,9 @@ use std::time::Duration;
 
 /// Identity of this gateway on the wire. It is not decorative: Cloudflare in
 /// front of some providers answers `403 error code: 1010` to a request with no
-/// User-Agent, so the shared client must always send one. The opencode lanes
-/// override it with their official client string; every other provider relies
-/// on this default.
+/// User-Agent, so the shared client must always send one. The opencode and
+/// command-code lanes override it with their official client identities; every
+/// other provider relies on this default.
 pub const DEFAULT_USER_AGENT: &str = concat!("omniroute-rust/", env!("CARGO_PKG_VERSION"));
 
 /// Failed upstream dispatch. One error type covers both the regular reqwest
@@ -171,9 +171,9 @@ impl UpstreamClient {
     pub fn new(config: &Config) -> Self {
         // reqwest sends no User-Agent unless one is set, and an absent one is
         // not neutral: Cloudflare in front of some providers answers
-        // `403 error code: 1010` to it. The opencode lanes overwrite this with
-        // their official client string, so this default only decides what the
-        // remaining providers identify themselves as.
+        // `403 error code: 1010` to it. The opencode and command-code lanes
+        // overwrite this with their official client identities, so this default
+        // only decides what the remaining providers identify themselves as.
         let http = Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
@@ -306,6 +306,7 @@ pub fn build_upstream_request(
             for (k, v) in &entry.extra_headers {
                 headers.push((k.clone(), v.clone()));
             }
+            add_opencode_headers(provider, &mut headers);
             let path = entry.chat_path.clone().unwrap_or_else(|| "/messages".to_string());
             let mut url = format!("{base}{path}");
             if entry.url_suffix.is_empty() {
@@ -555,6 +556,34 @@ mod tests {
     }
 
     #[test]
+    fn command_code_sends_the_official_cli_identity_headers() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        let e = reg.get("command-code").unwrap();
+        let (url, headers) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "command-code",
+            "deepseek/deepseek-v4-flash-fast",
+            false,
+            Some("sk-cc".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(url, "https://api.commandcode.ai/provider/v1/chat/completions");
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(header("user-agent"), Some("cli"));
+        assert_eq!(header("x-command-code-version"), Some("1.100.3"));
+        assert_eq!(header("authorization"), Some("Bearer sk-cc"));
+    }
+
+    #[test]
     fn opencode_inference_headers_omit_the_go_request_id() {
         let c = cfg();
         let reg = Registry::new(static_registry());
@@ -571,5 +600,31 @@ mod tests {
         }
         assert_eq!(header("x-opencode-project"), Some("global"));
         assert_eq!(header("x-opencode-request"), None);
+    }
+
+    #[test]
+    fn opencode_claude_format_keeps_the_official_cli_identity() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        let e = reg.get("opencode-go").unwrap();
+        let mut e = (*e).clone();
+        e.format = Format::Claude;
+        let (url, headers) = build_upstream_request(
+            &c,
+            &reg,
+            &e,
+            "opencode-go",
+            "qwen3.8-flash",
+            true,
+            Some("sk-go".into()),
+            None,
+        )
+        .unwrap();
+        assert!(url.ends_with("/messages?stream=true"), "{url}");
+        let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(header("user-agent"), Some(crate::opencode_free::OFFICIAL_USER_AGENT));
+        assert_eq!(header("x-opencode-client"), Some("cli"));
+        assert_eq!(header("x-opencode-project"), Some("global"));
+        assert!(header("x-opencode-request").is_some_and(|value| value.starts_with("msg_")));
     }
 }

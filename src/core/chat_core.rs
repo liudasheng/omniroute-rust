@@ -3076,7 +3076,7 @@ async fn try_candidate(
     // base URL from the models.dev catalog and the identical body is refused on
     // `/zen/v1`. Paid models keep the registry base; only the zero-cost lane is
     // re-homed here — first onto the flat `/inference/v1` route (the legacy
-    // fallback), then onto the 2.1 client's family route
+    // fallback), then onto the official client's family route
     // (`/inference/openai/v1/...`).
     let mut url = url;
     if free_lane {
@@ -3095,8 +3095,8 @@ async fn try_candidate(
         // random shape with 429 FreeUsageLimitError, and groups both its budget
         // and the upstream prompt cache by this value. The official client
         // sends the same value under four header names. The same helper sets
-        // the 2.1 User-Agent and drops the Go-tier request id the inference
-        // surface refuses.
+        // the official CLI User-Agent and drops the Go-tier request id the
+        // inference surface refuses.
         //
         // The caller may pin a specific session (the admission fallback retries
         // with an already-accepted one); otherwise the persistent memo derives

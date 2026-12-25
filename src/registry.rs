@@ -496,8 +496,12 @@ pub fn static_registry() -> Vec<RegistryEntry> {
     // (MODEL_NOT_IN_PLAN), so the probe default is an id that answers on this
     // endpoint with a basic key. Without a registry entry the connection could
     // neither be tested nor synced ("provider 'command-code' not registered").
-    v.push(entry("command-code", Format::OpenAI, "https://api.commandcode.ai/provider/v1", AuthHeader::Bearer,
-        &["deepseek/deepseek-v4-flash-fast", "z-ai/glm-5.3-flash", "zai-org/GLM-5.3"]));
+    let mut e = entry("command-code", Format::OpenAI, "https://api.commandcode.ai/provider/v1", AuthHeader::Bearer,
+        &["deepseek/deepseek-v4-flash-fast", "z-ai/glm-5.3-flash", "zai-org/GLM-5.3"]);
+    for (name, value) in crate::command_code::IDENTITY_HEADERS {
+        e.extra_headers.push((name.into(), value.into()));
+    }
+    v.push(e);
 
     v.push(entry("groq", Format::OpenAI, "https://api.groq.com/openai/v1", AuthHeader::Bearer,
         &["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen-2.5-32b"]));

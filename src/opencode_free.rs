@@ -40,17 +40,16 @@ pub const INFERENCE_BASE_URL: &str = "https://opencode.ai/inference";
 /// Literal credential of the anonymous free lane (reference:
 /// `anonymousZenKey = "public"`).
 pub const ANONYMOUS_KEY: &str = "public";
-/// User-Agent of the official CLI release the free lane is verified with.
+/// User-Agent the gateway presents as the official CLI.
 ///
-/// The v2 gate fingerprints the client: this exact string is what the 2.1.4
-/// client sends, and it is also what the Bun transport advertised when the
-/// lane answered 200.
-pub const OFFICIAL_USER_AGENT: &str = "opencode/latest/2.1.4/cli";
-/// Family-scoped inference base the 2.1 client posts to.
+/// The v2 gate fingerprints the client: this exact string is what the 2.6.7
+/// client sends.
+pub const OFFICIAL_USER_AGENT: &str = "opencode/latest/2.6.7/cli";
+/// Family-scoped inference base the official client posts to.
 ///
-/// The 2.1 client groups `/inference` routes by provider family, so the wire
+/// The client groups `/inference` routes by provider family, so the wire
 /// path is `/inference/openai/v1/chat/completions` (and `/responses`), not the
-/// flat `/inference/v1/...` route a 2.0 client used. Both answer, but only the
+/// flat `/inference/v1/...` route older clients used. Both answer, but only the
 /// family route is what the current official client sends, so that is the one
 /// the free lane uses. See [`lane_url`].
 pub const INFERENCE_OPENAI_API_BASE: &str = "https://opencode.ai/inference/openai/v1";

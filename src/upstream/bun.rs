@@ -1730,7 +1730,7 @@ mod tests {
         let headers = vec![
             ("authorization".to_string(), "Bearer public".to_string()),
             ("content-type".to_string(), "application/json".to_string()),
-            ("user-agent".to_string(), "opencode/latest/2.1.4/cli".to_string()),
+            ("user-agent".to_string(), "opencode/latest/2.6.7/cli".to_string()),
             ("x-opencode-client".to_string(), "cli".to_string()),
             ("x-opencode-project".to_string(), "global".to_string()),
             ("x-opencode-session".to_string(), "ses_x".to_string()),
@@ -1750,7 +1750,7 @@ mod tests {
 Authorization: Bearer public\r\n\
 Content-Length: 7\r\n\
 Content-Type: application/json\r\n\
-User-Agent: opencode/latest/2.1.4/cli\r\n\
+User-Agent: opencode/latest/2.6.7/cli\r\n\
 x-opencode-client: cli\r\n\
 x-opencode-project: global\r\n\
 x-opencode-session: ses_x\r\n\
