@@ -356,6 +356,72 @@ fn rotate_tokens() -> &'static std::sync::Mutex<Vec<String>> {
     SEEN.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+/// Authorization tokens the transient-503 rotation mock saw, in arrival order.
+fn rotate_503_tokens() -> &'static std::sync::Mutex<Vec<String>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Authorization tokens the all-503 mock saw, in arrival order.
+fn all_503_tokens() -> &'static std::sync::Mutex<Vec<String>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn cloudflare_503() -> axum::response::Response {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::CONTENT_TYPE, "text/html")],
+        "<!DOCTYPE html><title>Worker exceeded resource limits | api.commandcode.ai | Cloudflare</title>",
+    )
+        .into_response()
+}
+
+fn bearer_token(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The first account gets a Cloudflare-style 503; the sibling answers.
+async fn rotate_503_chat(
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::response::Response {
+    let token = bearer_token(&headers);
+    let first = {
+        let mut seen = rotate_503_tokens().lock().unwrap();
+        let first = seen.is_empty();
+        seen.push(token);
+        first
+    };
+    if first {
+        return cloudflare_503();
+    }
+    let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("mock-model");
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        axum::Json(json!({
+            "id": "chatcmpl-rotate503", "object": "chat.completion", "created": 1, "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ROTATED-503"},
+                        "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        })),
+    )
+        .into_response()
+}
+
+/// Every account gets the same transient 503, so the retry must stay bounded.
+async fn all_503_chat(
+    headers: axum::http::HeaderMap,
+    axum::Json(_body): axum::Json<Value>,
+) -> axum::response::Response {
+    all_503_tokens().lock().unwrap().push(bearer_token(&headers));
+    cloudflare_503()
+}
+
 /// The first account is rate limited with a `Retry-After`; every other one
 /// answers normally.
 async fn rotate_chat(
@@ -414,6 +480,8 @@ fn mock_router(seen: Seen) -> Router {
         // The first account is rate limited, the second answers: proves a 429
         // rotates to a sibling account instead of ending the candidate.
         .route("/rotate/v1/chat/completions", post(rotate_chat))
+        .route("/rotate503/v1/chat/completions", post(rotate_503_chat))
+        .route("/all503/v1/chat/completions", post(all_503_chat))
         .route("/beta/v1/images/generations", post(images_generations))
         .route("/beta/v1/audio/transcriptions", post(audio_transcribe))
         .route("/beta/v1/batches", post(batches_create))
@@ -1165,6 +1233,99 @@ async fn a_429_rotates_to_a_sibling_account() {
         tokens.len(), 2,
         "the upstream must be asked twice (one 429, one success), saw {tokens:?}"
     );
+}
+
+/// A transient 503 from one account must rotate to a sibling account of the
+/// same provider instead of ending the candidate.
+#[tokio::test]
+async fn a_503_rotates_to_a_sibling_account() {
+    rotate_503_tokens().lock().unwrap().clear();
+    let (mock_base, _seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("provider-connections.json"),
+        json!([
+            {"id": "conn-1", "provider": "openai-compatible-rotate503", "name": "one",
+             "api_key": "key-one", "base_url": format!("{mock_base}/rotate503/v1"), "enabled": true},
+            {"id": "conn-2", "provider": "openai-compatible-rotate503", "name": "two",
+             "api_key": "key-two", "base_url": format!("{mock_base}/rotate503/v1"), "enabled": true}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    let gw = spawn_gateway(Arc::new(state)).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        None,
+        json!({"model": "openai-compatible-rotate503/mock-model",
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let tokens = rotate_503_tokens().lock().unwrap().clone();
+    assert_eq!(status, 200, "the sibling account must answer after a 503: {text}");
+    assert!(
+        text.contains("ROTATED-503"),
+        "the client must get the second account's answer: {text}"
+    );
+    assert_eq!(
+        tokens.len(), 2,
+        "the upstream must be asked twice (one 503, one success), saw {tokens:?}"
+    );
+    assert_ne!(tokens[0], tokens[1], "a sibling account must be tried: {tokens:?}");
+}
+
+/// When every account returns 503, the candidate loop must try each account
+/// once and then fail, not spin.
+#[tokio::test]
+async fn all_503_accounts_fail_after_one_attempt_each() {
+    all_503_tokens().lock().unwrap().clear();
+    let (mock_base, _seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("provider-connections.json"),
+        json!([
+            {"id": "conn-1", "provider": "openai-compatible-all503", "name": "one",
+             "api_key": "key-one", "base_url": format!("{mock_base}/all503/v1"), "enabled": true},
+            {"id": "conn-2", "provider": "openai-compatible-all503", "name": "two",
+             "api_key": "key-two", "base_url": format!("{mock_base}/all503/v1"), "enabled": true},
+            {"id": "conn-3", "provider": "openai-compatible-all503", "name": "three",
+             "api_key": "key-three", "base_url": format!("{mock_base}/all503/v1"), "enabled": true}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    // A combo with one member keeps the fallback chain from wandering into
+    // unrelated keyed providers once every account of this one has failed.
+    let combo = ComboConfig {
+        name: "all503-combo".into(),
+        strategy: Some("priority".into()),
+        providers: vec!["openai-compatible-all503/mock-model".into()],
+        models: vec![],
+    };
+    let state = AppState::for_tests(vec![combo], Some(dir.path().to_path_buf()));
+    let gw = spawn_gateway(Arc::new(state)).await;
+    let resp = post_json(
+        &format!("{gw}/v1/chat/completions"),
+        None,
+        json!({"model": "all503-combo",
+               "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let tokens = all_503_tokens().lock().unwrap().clone();
+    assert!(status.is_server_error(), "every account failed: {status} {text}");
+    assert_eq!(
+        tokens.len(), 3,
+        "each account must be tried once before giving up, saw {tokens:?}"
+    );
+    let mut unique = tokens.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 3, "the retries must reach distinct accounts: {tokens:?}");
 }
 
 fn now_ms_test() -> u128 {

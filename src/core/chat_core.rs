@@ -700,6 +700,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // inside that region, and a client disconnect would otherwise drop
             // the future without ever reaching `end_request`, leaking the slot
             // until the concurrency limit rejects the provider for good.
+            let mut failure_recorded_for_result = false;
             let (account, result) = if is_opencode_free_lane(&cand.provider, &cand.model) {
                 try_free_lane_candidate(
                     &state,
@@ -722,12 +723,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // provider name for config-level credentials (no connection
                 // id), so two of them would share one key and never look
                 // "already tried".
-                let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
+                let account_count = state.accounts_for(&cand.provider).len();
+                let mut accounts_left = account_count.max(1);
                 let mut tried_keys: Vec<String> = Vec::new();
                 // The candidate itself was already counted by `attempts += 1`
                 // above; only the sibling retries are extra upstream calls.
                 let mut first_try = true;
                 loop {
+                    failure_recorded_for_result = false;
                     let circuit_key = match &account {
                         Some(a) => a.circuit_key(&cand.provider),
                         None => cand.provider.clone(),
@@ -763,7 +766,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // keys can still serve. Cool only the account that said no
                     // and retry the same candidate on the next one; when every
                     // account has refused, fall through to the next candidate
-                    // so the chain keeps moving.
+                    // so the chain keeps moving. Transient 5xx failures can also
+                    // be specific to one account's upstream path, so give a
+                    // sibling account one bounded chance at the same candidate.
                     let Some(err) = quota_refusal(&result) else {
                         break (account, result);
                     };
@@ -771,13 +776,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // A 429 is an account's verdict, not the model's: when
                     // the provider has another account, that one may still
                     // have quota, so rotate instead of giving the candidate up.
-                    let other_accounts_wait = err.status == 429
-                        && state.accounts_for(&cand.provider).len() > 1;
+                    let other_accounts_wait = err.status == 429 && account_count > 1;
                     let quota_retry = is_account_quota_refusal(cand, err)
                         || (subscription && err.status == 429)
                         || other_accounts_wait;
                     let auth_retry = subscription && matches!(err.status, 401 | 403);
-                    if !quota_retry && !auth_retry {
+                    let transient_retry = is_account_transient_failure(err) && account_count > 1;
+                    if !quota_retry && !auth_retry && !transient_retry {
                         break (account, result);
                     }
                     if quota_retry {
@@ -788,11 +793,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     } else {
                         state.circuits.record_failure(&circuit_key,
                             FailureKind::from_status(err.status), entry.is_local, entry.auth_type);
+                        failure_recorded_for_result = true;
                     }
-                    tracing::warn!(
-                        provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
-                        status = err.status, "account refused request; considering an eligible sibling account"
-                    );
                     accounts_left = accounts_left.saturating_sub(1);
                     if accounts_left == 0
                         || attempts.saturating_add(extra_attempts) >= MAX_GLOBAL_ATTEMPTS
@@ -800,7 +802,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         break (account, result);
                     }
                     match state.pick_account_excluding(&cand.provider, Some(&cand.model), &tried_keys) {
-                        Some(next) => account = Some(next),
+                        Some(next) => {
+                            tracing::warn!(
+                                provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
+                                status = err.status, "account failed; considering an eligible sibling account"
+                            );
+                            account = Some(next);
+                        }
                         None => break (account, result),
                     }
                 }
@@ -966,9 +974,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "candidate rejected the model (model-scoped cooldown only); falling back"
                         );
                     } else {
-                        state
-                            .circuits
-                            .record_failure(&circuit_key, kind, entry.is_local, entry.auth_type);
+                        if !failure_recorded_for_result {
+                            state
+                                .circuits
+                                .record_failure(&circuit_key, kind, entry.is_local, entry.auth_type);
+                        }
                         tracing::warn!(
                             provider = %cand.provider,
                             account = %account_label.as_deref().unwrap_or("-"),
@@ -1548,6 +1558,14 @@ fn is_account_quota_refusal(cand: &combo::Candidate, err: &ApiError) -> bool {
     }
     // A free-lane budget refusal is handled by the free lane's own rotation.
     !crate::opencode_free::is_free_usage_limit(err.status, &err.message)
+}
+
+/// A transient upstream server failure can be specific to one account's edge
+/// or egress path, so a sibling account may answer the same request. The
+/// internal empty-stream marker has its own bounded retry in the candidate
+/// loop and must not consume sibling attempts.
+fn is_account_transient_failure(err: &ApiError) -> bool {
+    matches!(err.status, 500 | 502 | 503 | 504) && err.code != EMPTY_STREAM_ERROR_CODE
 }
 
 /// Execute one candidate end-to-end: translate → upstream → translate back.
@@ -5276,6 +5294,21 @@ mod tests {
         assert!(responses.contains("\"bad_gateway\""), "{responses}");
         assert!(responses.contains("\"sequence_number\":1"), "{responses}");
         assert!(!responses.contains("response.completed"), "{responses}");
+    }
+
+    /// Only transient upstream 5xx failures are account-retryable; the internal
+    /// empty-stream marker keeps its own candidate-level retry budget.
+    #[test]
+    fn transient_server_failures_rotate_accounts_except_empty_stream() {
+        for status in [500, 502, 503, 504] {
+            assert!(is_account_transient_failure(&ApiError::new(status, "upstream failed")));
+        }
+        for status in [400, 401, 403, 404, 429] {
+            assert!(!is_account_transient_failure(&ApiError::new(status, "not transient")));
+        }
+        let mut empty = ApiError::new(502, "upstream returned empty content");
+        empty.code = EMPTY_STREAM_ERROR_CODE.into();
+        assert!(!is_account_transient_failure(&empty));
     }
 
     /// A reasoning-only chunk is output: `reply_text_of` must see it, or the
